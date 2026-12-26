@@ -32,8 +32,10 @@ jobs:
           "$GITHUB_WORKSPACE/bin/gomint" new demo -y -no-tidy -no-git
           "$GITHUB_WORKSPACE/bin/gomint" new demo2 -y -no-tidy -no-git -db mongodb -redis yes -opensearch yes
           "$GITHUB_WORKSPACE/bin/gomint" new demo3 -y -no-tidy -no-git -orm pgx -sqlc yes
-          "$GITHUB_WORKSPACE/bin/gomint" new demo4 -y -no-tidy -no-git -framework fiber -testcontainers yes
-          test -z "$(gofmt -l demo demo2 demo3 demo4)"
+          "$GITHUB_WORKSPACE/bin/gomint" new demo4 -y -no-tidy -no-git -framework fiber -testcontainers yes -ci github
+          "$GITHUB_WORKSPACE/bin/gomint" new demo5 -y -no-tidy -no-git -ci gitlab
+          test -z "$(gofmt -l demo demo2 demo3 demo4 demo5)"
+          test -f demo4/.github/workflows/ci.yml && test -f demo5/.gitlab-ci.yml
           test -x demo/.githooks/pre-commit
       - name: Cross-compile
         env:
