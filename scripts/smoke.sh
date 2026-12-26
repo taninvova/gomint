@@ -3,7 +3,8 @@
 # plus one with the Redis and OpenSearch clients, a few with sqlc and a few
 # with the testcontainers test. Each project is compiled (the integration
 # tests too, without being run), vetted, and its own tests are run.
-# When golangci-lint is on the PATH, each project is linted as well.
+# When golangci-lint is on the PATH, each project is linted as well, and when
+# actionlint is, so is each generated GitHub workflow.
 # The sqlc projects only compile their generated code when sqlc is on the PATH.
 # Usage: scripts/smoke.sh [quick]
 #   quick = one project per framework and per data layer instead of the full matrix.
@@ -18,12 +19,15 @@ rm -rf "$work" && mkdir -p "$work" && cd "$work" || exit 1
 pass=0; fail=0; failed=()
 lint=true
 command -v golangci-lint >/dev/null 2>&1 && lint="golangci-lint run"
+workflow() { # lints .github/workflows when there is one and actionlint is installed
+  [ ! -d .github/workflows ] || ! command -v actionlint >/dev/null 2>&1 || actionlint .github/workflows/*.yml
+}
 check() { # framework db orm [suffix extra-flags...]
   local f="$1" d="$2" o="$3" suffix="${4:-}"
   shift 3; [ $# -gt 0 ] && shift
   local name="p-$f-$d-$o${suffix:+-$suffix}"
   if "$bin" new "$name" -y -no-git -framework "$f" -db "$d" -orm "$o" "$@" >"$name.log" 2>&1 \
-     && (cd "$name" && go build ./... && go vet -tags integration ./... && go test ./... && $lint) >>"$name.log" 2>&1; then
+     && (cd "$name" && go build ./... && go vet -tags integration ./... && go test ./... && $lint && workflow) >>"$name.log" 2>&1; then
     pass=$((pass+1)); echo "ok    $f $d $o $*"
   else
     fail=$((fail+1)); failed+=("$name"); echo "FAIL  $f $d $o $*   (see .smoke/$name.log)"
@@ -45,6 +49,8 @@ common() {
   check nethttp mysql sql tc -testcontainers yes
   check nethttp mysql bun tc -testcontainers yes
   check nethttp mongodb sql tc -testcontainers yes
+  check nethttp postgres sql ci-github -ci github -testcontainers yes
+  check nethttp postgres sql ci-gitlab -ci gitlab -testcontainers yes
 }
 
 if [ "${1:-}" = quick ]; then

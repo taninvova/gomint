@@ -86,7 +86,7 @@ generated are not touched.
 | Go | building and running | yes |
 | [just](https://github.com/casey/just) | the task runner (`just dev`, `just migrate`, ...) | yes, or run the commands in the `justfile` by hand |
 | Docker with Compose | `just up` (local database and other services), `just docker-build` | only for those recipes |
-| air, golangci-lint, goose, sqlc | live reload, lint, migrations, query code | installed for you by `just setup` |
+| air, golangci-lint, govulncheck, goose, sqlc | live reload, lint, vulnerability check, migrations, query code | installed for you by `just setup` |
 | [Atlas CLI](https://atlasgo.io/docs) | migrations in an ent project | only with `-orm ent` and migrations; install it yourself (`brew install ariga/tap/atlas`) |
 
 ## Quick start
@@ -151,6 +151,7 @@ with that name already exists. Flags can go before or after the name.
 | `-migrations` | `yes`, `no` | `yes` | SQL databases only; goose, or Atlas with `-orm ent` |
 | `-tests` | `yes`, `no` | `yes` | handler tests in `internal/server` |
 | `-testcontainers` | `yes`, `no` | `no` | only with `-tests yes` and `-db postgres`, `mysql` or `mongodb` |
+| `-ci` | `none`, `github`, `gitlab` | `none` | pipeline and update-bot files for that system |
 | `-y` | | | accept the default for everything not set by a flag |
 | `-no-tidy` | | | skip `go mod tidy` and ent code generation (works offline) |
 | `-no-git` | | | skip `git init` |
@@ -303,6 +304,10 @@ and an example migration.
       internal/database/database_integration_test.go   database test in Docker (with testcontainers)
       .golangci.yml                  golangci-lint settings
       .githooks/pre-commit           runs the linter before each commit
+      .github/workflows/ci.yml       pipeline                   (with -ci github)
+      .github/dependabot.yml         weekly update pull requests (with -ci github)
+      .gitlab-ci.yml                 pipeline                   (with -ci gitlab)
+      renovate.json                  Renovate settings          (with -ci gitlab)
       internal/database/database.go  database connection        (with a database)
       internal/queue/rabbitmq.go     RabbitMQ client            (with RabbitMQ)
       internal/cache/redis.go        Redis client               (with Redis)
@@ -435,6 +440,31 @@ each commit. `just setup` turns it on with
 `git config core.hooksPath .githooks`, so each clone needs `just setup` once.
 `git commit --no-verify` skips it for one commit.
 
+### CI
+
+`-ci github` and `-ci gitlab` write the same pipeline for either system:
+
+| Job | Does | When |
+| --- | --- | --- |
+| `lint` | golangci-lint with the project's `.golangci.yml` | every push and pull request |
+| `test` | `go build ./...` and `go test ./...` | every push and pull request |
+| `integration` | `go test -tags integration ./...`, with Docker | the same, in projects with testcontainers |
+| `vuln` | govulncheck, failing on a vulnerability in code the project calls | every push and pull request |
+| `docker-build` | builds the image without pushing it | every push and pull request |
+| `release` | builds the image with the tag stamped in and pushes it as `<tag>` and `latest` | a tag starting with `v` |
+
+| | GitHub | GitLab |
+| --- | --- | --- |
+| Pipeline file | `.github/workflows/ci.yml` | `.gitlab-ci.yml` |
+| Image goes to | `ghcr.io/<owner>/<repository>` | the project's container registry |
+| Registry login | the workflow's own token | the credentials GitLab gives each job |
+| Go version | the latest stable release | the `golang:<version>` image, where the version is the Go on the machine that ran `gomint` |
+| Update bot | `.github/dependabot.yml`: weekly, for Go modules, actions and Docker base images | `renovate.json`: used only if Renovate runs against the GitLab instance |
+
+Neither needs a secret set up. On GitLab, the `docker-build`, `release` and
+`integration` jobs run Docker inside the job, so the runner must allow
+docker-in-docker (privileged mode).
+
 ### Tests
 
 With `-tests yes`, `internal/server/server_test.go` checks `/healthz`,
@@ -559,7 +589,7 @@ only.
 | Recipe | Does | Present when |
 | --- | --- | --- |
 | `just` | lists recipes | always |
-| `just setup` | installs air and golangci-lint (and goose, sqlc) at fixed versions, downloads modules, turns on the pre-commit hook; with ent migrations, says so if the Atlas CLI is missing | always |
+| `just setup` | installs air, golangci-lint and govulncheck (and goose, sqlc) at fixed versions, downloads modules, turns on the pre-commit hook; with ent migrations, says so if the Atlas CLI is missing | always |
 | `just dev` | runs with live reload (air) | always |
 | `just run` | runs once | always |
 | `just build` | compiles to `bin/<name>`, with the version and commit from git stamped in | always |
@@ -567,6 +597,7 @@ only.
 | `just test-integration` | `go test -tags integration ./...`, which also starts the database in Docker | testcontainers |
 | `just lint` | `golangci-lint run` | always |
 | `just fmt` | `golangci-lint fmt` (gofumpt, goimports) | always |
+| `just vuln` | `govulncheck ./...`: known vulnerabilities in code the project calls | always |
 | `just tidy` | `go mod tidy` | always |
 | `just docker-build` | builds the image, tagged with the version and `latest` | always |
 | `just docker-run` | builds, then runs the image with `.env` on port 8080 | always |
@@ -701,14 +732,14 @@ that defines `Open(url string)` and `Close(...)`.
 Build and test:
 
     go build -o bin/gomint ./cmd/gomint
-    scripts/smoke.sh quick     # 28 representative projects
+    scripts/smoke.sh quick     # 30 representative projects
     scripts/smoke.sh           # every framework x database x data layer, plus Redis, OpenSearch and sqlc
 
 `smoke.sh` generates each project with real `go mod tidy`, then builds it,
 vets it (including the integration test files, which are compiled but not
 run) and runs its tests. With golangci-lint on your PATH it also lints each
 project, which is the only check that the templates pass the generated lint
-settings. Output goes to `.smoke/`, with one log per project. It needs network access and takes a while on a cold module
+settings, and with actionlint it checks each generated GitHub workflow. Output goes to `.smoke/`, with one log per project. It needs network access and takes a while on a cold module
 cache. Run it after changing any template: the templates are only strings
 here, so nothing else compiles them. The sqlc projects only compile their
 generated code when sqlc is on your PATH; without it they pass on the
@@ -720,7 +751,7 @@ GitHub Actions, in `.github/workflows/`.
 
 | Workflow | When | Does |
 | --- | --- | --- |
-| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates four projects offline and checks their Go files parse, cross-compiles for every release target |
+| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates five projects offline and checks their Go files parse, cross-compiles for every release target |
 | `release.yml` | tags `v*` | runs the CI checks, builds `gomint` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
 
 To cut a release:
@@ -754,7 +785,7 @@ locally before tagging.
 | `-orm pgx needs -db postgres` | pgx talks to Postgres only. Pick another data layer for MySQL or SQLite. |
 | `atlas: command not found` | An ent project's migrations need the Atlas CLI: `brew install ariga/tap/atlas`, or see the [Atlas docs](https://atlasgo.io/docs). |
 | `just migrate-new` fails in an ent project | Atlas could not start its scratch database. For Postgres and MySQL, Docker must be running. |
-| `air`, `golangci-lint`, `goose` or `sqlc`: `command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
+| `air`, `golangci-lint`, `govulncheck`, `goose` or `sqlc`: `command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
 | App exits with `connect redis` or `connect opensearch` | The server in `REDIS_URL` or `OPENSEARCH_URL` is unreachable. Run `just up`, fix the URL, or empty it to disable that client. |
 | MongoDB: `connect database` with `connection reset by peer` on `[::1]` | The URL uses `localhost`, which resolved to IPv6. Use `127.0.0.1`. |
 | `just up` fails on a port | Something already listens on one of 5432, 3306, 27017, 5672, 15672, 6379 or 9200. Stop it or change the port mapping in `docker-compose.yml` and the matching URL in `.env`. |
