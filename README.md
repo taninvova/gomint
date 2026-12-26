@@ -1,0 +1,462 @@
+# gokick
+
+`gokick` scaffolds a Go web service. It asks which web framework, database,
+data layer and extras you want, then writes a project that is wired together
+and ready for `just dev`.
+
+    gokick new myapp
+
+The tool is one Go file (`cmd/gokick/main.go`) with no dependencies outside the standard library.
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Command reference](#command-reference)
+- [Choices](#choices)
+- [What gets generated](#what-gets-generated)
+- [Working in a generated project](#working-in-a-generated-project)
+- [How the tool runs](#how-the-tool-runs)
+- [Developing gokick](#developing-gokick)
+- [CI and releases](#ci-and-releases)
+- [Troubleshooting](#troubleshooting)
+
+## Install
+
+Pick one. All of them give you a `gokick` command.
+
+**Linux and macOS** (no Go needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/taninvova/go-kit/main/install.sh | sh
+```
+
+This downloads the latest released binary for your system (amd64 or arm64),
+checks it against the release's SHA-256 checksums and puts it in
+`~/.local/bin`. Run it again to update.
+
+**With Go** (any system, Go 1.22+):
+
+```sh
+go install github.com/taninvova/go-kit/cmd/gokick@latest
+```
+
+The binary lands in `$(go env GOPATH)/bin`.
+
+**Windows**: use `go install` as above, or download
+`gokick-windows-amd64.exe` from the
+[Releases page](https://github.com/taninvova/go-kit/releases/latest).
+
+**From a clone**: `go install ./cmd/gokick`.
+
+The install script takes its options as environment variables, set on the
+`sh` side of the pipe:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GOKICK_VERSION` | `latest` | release tag to install, e.g. `v0.1.0` |
+| `GOKICK_BIN_DIR` | `~/.local/bin` | where the binary goes |
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/taninvova/go-kit/main/install.sh | GOKICK_VERSION=v0.1.0 GOKICK_BIN_DIR=/usr/local/bin sh
+```
+
+### What a generated project needs
+
+| Tool | Used for | Required |
+| --- | --- | --- |
+| Go | building and running | yes |
+| [just](https://github.com/casey/just) | the task runner (`just dev`, `just migrate`, ...) | yes, or run the commands in the `justfile` by hand |
+| Docker with Compose | `just up` (local database / RabbitMQ), `just docker-build` | only for those recipes |
+| air, goose | live reload, migrations | installed for you by `just setup` |
+
+## Quick start
+
+Interactive:
+
+    $ gokick new myapp
+    Go module path (e.g. github.com/you/myapp) [myapp]: github.com/you/myapp
+
+    Web framework:
+      1) net/http (standard library)
+      2) chi
+      3) Gin
+      4) Echo v4
+      5) Echo v5
+      6) Fiber
+    Choose [1]: 2
+    ...
+
+Each prompt accepts a number or the option's key (`chi`), and Enter takes the
+value in brackets.
+
+Then:
+
+    cd myapp
+    just setup      # installs air (and goose), downloads modules
+    just up         # starts the local database and RabbitMQ in Docker
+    just migrate    # applies migrations/
+    just dev        # live reload; open http://localhost:8080/healthz
+
+Non-interactive:
+
+    gokick new myapp -framework chi -db postgres -orm sqlx \
+        -rabbitmq yes -migrations yes -module github.com/you/myapp
+
+    gokick new myapp -y      # every default, no questions
+
+## Command reference
+
+    gokick new <name> [flags]
+
+`<name>` becomes the folder, the binary name and the default module path. It
+may contain letters, digits, `.`, `_` and `-`. The command stops if a folder
+with that name already exists. Flags can go before or after the name.
+
+| Flag | Values | Default with `-y` | Notes |
+| --- | --- | --- | --- |
+| `-module` | any Go module path | the project name | e.g. `github.com/you/myapp` |
+| `-framework` | `nethttp`, `chi`, `gin`, `echo`, `echo5`, `fiber` | `nethttp` | |
+| `-db` | `postgres`, `mysql`, `sqlite`, `none` | `postgres` | |
+| `-orm` | `sql`, `sqlx`, `gorm`, `bun`, `ent` | `sql` | not asked when `-db none` |
+| `-rabbitmq` | `yes`, `no` | `yes` | |
+| `-migrations` | `yes`, `no` | `yes` | not offered with `-db none` or `-orm ent` |
+| `-y` | | | accept the default for everything not set by a flag |
+| `-no-tidy` | | | skip `go mod tidy` and ent code generation (works offline) |
+| `-no-git` | | | skip `git init` |
+
+Any prompt whose flag is set is not asked, so you can pin some answers and be
+asked for the rest.
+
+## Choices
+
+### Web framework
+
+| Key | Library | Notes |
+| --- | --- | --- |
+| `nethttp` | standard library `net/http` | uses the Go 1.22 method patterns (`GET /healthz`) |
+| `chi` | `github.com/go-chi/chi/v5` | |
+| `gin` | `github.com/gin-gonic/gin` | release mode, own recovery and request log |
+| `echo` | `github.com/labstack/echo/v4` | |
+| `echo5` | `github.com/labstack/echo/v5` | handlers take `*echo.Context`; served through a plain `http.Server` |
+| `fiber` | `github.com/gofiber/fiber/v2` | |
+
+Every choice produces the same `server` package API (`New`, `Start`,
+`Shutdown`), a request-logging middleware that writes through zerolog, panic
+recovery where the framework has it, and `GET /healthz`.
+
+### Database driver
+
+| Key | Driver | Default `DATABASE_URL` |
+| --- | --- | --- |
+| `postgres` | `github.com/jackc/pgx/v5/stdlib` | `postgres://postgres:postgres@localhost:5432/<name>?sslmode=disable` |
+| `mysql` | `github.com/go-sql-driver/mysql` | `root:root@tcp(localhost:3306)/<name>?parseTime=true` |
+| `sqlite` | `modernc.org/sqlite` (pure Go, no cgo) | `file:<name>.db` |
+| `none` | | |
+
+The Postgres and MySQL defaults match the containers in the generated
+`docker-compose.yml`.
+
+### Data layer
+
+| Key | Library | `database.Open` returns |
+| --- | --- | --- |
+| `sql` | `database/sql` | `*sql.DB` |
+| `sqlx` | `github.com/jmoiron/sqlx` | `*sqlx.DB` |
+| `gorm` | `gorm.io/gorm` with the matching `gorm.io/driver/*` (SQLite uses `github.com/glebarez/sqlite`, which needs no cgo) | `*gorm.DB` |
+| `bun` | `github.com/uptrace/bun` with the matching dialect | `*bun.DB` |
+| `ent` | `entgo.io/ent` | the generated `*ent.Client` |
+
+With `ent`, the tool writes an example schema to `ent/schema/user.go`, runs
+ent's code generator, and adds `just generate`. Edit or add schemas, then run
+`just generate` again. With SQLite the default URL adds
+`?_pragma=foreign_keys(1)`, which ent's schema migration requires.
+
+### RabbitMQ
+
+Uses CloudAMQP's client, `github.com/cloudamqp/amqp-client.go`. The generated
+`internal/queue` package exposes `Connect`, `Publish`, `Subscribe` and
+`Close`. The client reconnects by itself and re-declares queues and consumers,
+so a handler can receive the same message twice after a dropped connection.
+Write handlers to be idempotent.
+
+### Migrations
+
+[goose](https://github.com/pressly/goose) with plain SQL files in
+`migrations/`. A starter migration creates a `users` table in the dialect of
+the chosen database. Not offered with ent, which manages its own schema.
+
+## What gets generated
+
+    myapp/
+      cmd/myapp/main.go              entry point
+      internal/config/config.go      settings
+      internal/logger/logger.go      zerolog setup
+      internal/server/server.go      HTTP server and routes
+      internal/database/database.go  database connection        (with a database)
+      internal/queue/rabbitmq.go     RabbitMQ client            (with RabbitMQ)
+      ent/schema/user.go             example schema             (with ent)
+      ent/generate.go                go:generate directive      (with ent)
+      migrations/00001_init.sql      starter migration          (with migrations)
+      docker-compose.yml             local Postgres / MySQL / RabbitMQ
+      Dockerfile  .dockerignore
+      .air.toml
+      justfile
+      .env  .env.example
+      .gitignore
+      README.md
+      go.mod  go.sum
+
+`docker-compose.yml` is left out when nothing needs a container (SQLite or no
+database, and no RabbitMQ).
+
+### `cmd/<name>/main.go`
+
+Runs in this order:
+
+1. Load and validate config. On error it prints the problem and exits.
+2. Create the logger.
+3. Open the database and ping it. A failure is fatal.
+4. Connect to RabbitMQ if `CLOUDAMQP_URL` is set; otherwise log a warning and carry on.
+5. Start the HTTP server.
+6. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period.
+
+### Configuration
+
+`.env` is loaded with `github.com/joho/godotenv`, then
+`github.com/caarlos0/env/v11` parses the environment into a typed struct.
+Real environment variables win over `.env`, so containers can simply pass
+variables in.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `APP_ENV` | `development` | `development` gives pretty console logs; anything else gives JSON |
+| `PORT` | `8080` | HTTP port |
+| `LOG_LEVEL` | `info` (`debug` in the generated `.env`) | zerolog level |
+| `DATABASE_URL` | none | required when a database was chosen; the app will not start without it |
+| `CLOUDAMQP_URL` | empty | empty disables RabbitMQ; the generated `.env` points at the local container |
+| `FEATURE_EXAMPLE` | `false` | example feature flag |
+
+`.env` is git-ignored. `.env.example` is the committed copy with the same keys.
+
+To add a setting, add a field with an `env` tag to `Config`:
+
+```go
+SMTPHost string        `env:"SMTP_HOST,required"`
+Timeout  time.Duration `env:"TIMEOUT" envDefault:"5s"`
+```
+
+### Feature flags
+
+Flags are booleans in the `Features` struct, read from `FEATURE_<NAME>`:
+
+```go
+type Features struct {
+    Example     bool `env:"EXAMPLE" envDefault:"false"`
+    NewCheckout bool `env:"NEW_CHECKOUT" envDefault:"false"`
+}
+```
+
+Set `FEATURE_NEW_CHECKOUT=true` and check `cfg.Features.NewCheckout`. Changing
+a flag needs a restart. There is no per-user targeting.
+
+### Logging
+
+`logger.New` returns a `zerolog.Logger` with timestamps. Use it as
+`log.Info().Str("key", value).Msg("message")`. Each HTTP request is logged
+with method, path, duration and, where the framework exposes it, status.
+
+### Database
+
+`database.Open(url)` connects, pings and sets a small connection pool (10
+open, 5 idle, 30 minute lifetime). `database.Close` closes it. The return type
+depends on the data layer (see [Data layer](#data-layer)).
+
+### RabbitMQ client
+
+```go
+mq, err := queue.Connect(ctx, cfg.CloudAMQPURL)
+
+err = mq.Publish(ctx, "jobs", []byte(`{"id":1}`))
+
+sub, err := mq.Subscribe(ctx, "jobs", func(ctx context.Context, body []byte) error {
+    return nil // nil acks; an error rejects and requeues
+})
+defer sub.Cancel(ctx)
+```
+
+Queues are declared durable on first use. `Publish` returns after the broker
+confirms the message. To use the hosted broker, copy the URL from the
+CloudAMQP console (`amqps://user:pass@host/vhost`) into `CLOUDAMQP_URL`.
+
+### `docker-compose.yml`
+
+| Service | Image | Ports | Credentials |
+| --- | --- | --- | --- |
+| `postgres` | `postgres:17-alpine` | 5432 | `postgres` / `postgres`, database `<name>` |
+| `mysql` | `mysql:8.4` | 3306 | `root` / `root`, database `<name>` |
+| `rabbitmq` | `rabbitmq:4-management-alpine` | 5672, 15672 (management UI) | `guest` / `guest` |
+
+Only the services the project uses are written. Each has a health check, and
+`just up` waits until they pass. Database data is kept in a named volume.
+
+### `justfile`
+
+| Recipe | Does | Present when |
+| --- | --- | --- |
+| `just` | lists recipes | always |
+| `just setup` | installs air (and goose), downloads modules | always |
+| `just dev` | runs with live reload (air) | always |
+| `just run` | runs once | always |
+| `just build` | compiles to `bin/<name>` | always |
+| `just test` | `go test ./...` | always |
+| `just lint` | `go vet ./...` | always |
+| `just fmt` | `gofmt -w .` | always |
+| `just tidy` | `go mod tidy` | always |
+| `just docker-build` | builds the image | always |
+| `just docker-run` | builds, then runs the image with `.env` on port 8080 | always |
+| `just up` / `just down` | start / stop local services | compose file exists |
+| `just migrate` | applies pending migrations | migrations |
+| `just migrate-down` | rolls back the last migration | migrations |
+| `just migrate-status` | shows applied and pending migrations | migrations |
+| `just migrate-new <name>` | creates the next numbered SQL migration | migrations |
+| `just generate` | regenerates the ent client | ent |
+
+The justfile loads `.env`, so recipes see `DATABASE_URL` and the rest.
+
+### `.air.toml`
+
+Rebuilds `./cmd/<name>` into `tmp/main` and restarts it when a `.go` or
+`.env` file changes. `tmp/` is git-ignored.
+
+### `Dockerfile`
+
+Two stages. The build stage uses `golang:<version>-alpine`, where the version
+is the Go version on the machine that ran `gokick`, and produces a static
+binary (`CGO_ENABLED=0`). The final stage is
+`gcr.io/distroless/static-debian12:nonroot` with only the binary, running as a
+non-root user with `APP_ENV=production` and port 8080 exposed. Pass settings
+as environment variables; `.env` is not copied into the image.
+
+## Working in a generated project
+
+**Add a route.** Routes are registered in `internal/server/server.go`, next
+to `/healthz`.
+
+**Use the database in a handler.** `main.go` opens the database but does not
+pass it to the server yet. Add a parameter to `server.New` and pass `db` from
+`main.go`.
+
+**Add a table (goose).**
+
+    just migrate-new add_orders     # creates migrations/0000N_add_orders.sql
+    # edit the file: SQL under "-- +goose Up" and "-- +goose Down"
+    just migrate
+
+**Add an entity (ent).** Add a schema file in `ent/schema/`, run
+`just generate`, then create tables in development with
+`client.Schema.Create(ctx)`.
+
+**Switch to the hosted RabbitMQ.** Replace `CLOUDAMQP_URL` in `.env` with the
+CloudAMQP instance URL. The local container is then unused.
+
+**Run in Docker.** `just docker-run` builds and runs the image with `.env`.
+Inside the container `localhost` is the container itself, so point
+`DATABASE_URL` and `CLOUDAMQP_URL` at reachable hosts.
+
+## How the tool runs
+
+`gokick new` does these steps in order:
+
+1. Checks that `go` is on the PATH and that the target folder does not exist.
+2. Collects answers from flags and prompts.
+3. Writes every file.
+4. Runs `go mod init <module>`.
+5. Runs `gofmt -w .` on the new project.
+6. With ent: runs `go run -mod=mod entgo.io/ent/cmd/ent generate ./ent/schema`.
+7. Runs `go mod tidy`, which downloads the libraries the generated code imports and writes `go.sum`.
+8. Runs `git init`, if git is installed.
+9. Prints the next commands.
+
+Steps 6 and 7 need network access. If either fails, the project is still
+written and the tool prints the command to run later (`just generate`,
+`go mod tidy`). Library versions are whatever `go mod tidy` resolves on the
+day you run it; they are not pinned by gokick.
+
+## Developing gokick
+
+Everything is in `cmd/gokick/main.go`:
+
+| Part | Where |
+| --- | --- |
+| Option lists (`frameworks`, `databases`, `orms`) | top of the file |
+| Flag parsing and the run sequence | `main` |
+| Prompts | `ask`, `confirm`, `pick` |
+| Which files a project gets | `project.files` |
+| Templates that vary by choice | `mainGo`, `configGo`, `databaseGo`, `compose`, `envFile`, `readme` |
+| Static templates | `tpl*` constants, `servers`, `migrations` |
+
+Templates are Go strings. `__APP__`, `__MODULE__` and `__GOVERSION__` are
+replaced in every file. Templates that need backticks (struct tags) use `§`
+and swap it afterwards, because a Go raw string cannot contain a backtick.
+
+**Add a framework.** Add an entry to `frameworks` and a template to the
+`servers` map under the same key. The template must define `Server`,
+`New(log zerolog.Logger) *Server`, `Start(addr string) error` and
+`Shutdown(ctx context.Context) error`.
+
+**Add a database.** Add an entry to `databases`, a row to the driver table in
+`databaseGo`, a default URL in `envFile`, a service in `compose` if it needs a
+container, and a starter migration in `migrations`.
+
+**Add a data layer.** Add an entry to `orms` and a `case` in `databaseGo`
+that defines `Open(url string)` and `Close(...)`.
+
+Build and test:
+
+    go build -o bin/gokick ./cmd/gokick
+    scripts/smoke.sh quick     # 13 representative projects
+    scripts/smoke.sh           # every framework x database x data layer
+
+`smoke.sh` generates each project with real `go mod tidy`, then runs
+`go build ./...` and `go vet ./...` in it. Output goes to `.smoke/`, with one
+log per project. It needs network access and takes a while on a cold module
+cache. Run it after changing any template: the templates are only strings
+here, so nothing else compiles them.
+
+## CI and releases
+
+GitHub Actions, in `.github/workflows/`.
+
+| Workflow | When | Does |
+| --- | --- | --- |
+| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, generates one project offline and checks its Go files parse, cross-compiles for every release target |
+| `release.yml` | tags `v*` | runs the CI checks, builds `gokick` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
+
+To cut a release:
+
+    git tag v0.1.0
+    git push origin v0.1.0
+
+The tag becomes the version the binary reports:
+
+    $ gokick version
+    gokick v0.1.0
+
+A `go install ...@v0.1.0` build reports the same tag, and a build from a
+working tree reports `dev` or a pseudo-version. The workflows do not run
+`scripts/smoke.sh`, because that needs to download every library; run it
+locally before tagging.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `error: "myapp" already exists` | The tool never writes into an existing folder. Remove it or pick another name. |
+| `go mod tidy failed` | No network, or a private module proxy. The project is complete; run `go mod tidy` inside it later. |
+| `ent code generation failed` | Same cause. Run `just generate`, then `go mod tidy`. |
+| App exits with `config: ... DATABASE_URL` | `.env` is missing or the variable is empty. Copy `.env.example` to `.env`. |
+| App exits with `connect database` | The database is not running. Run `just up`. |
+| App exits with `connect rabbitmq` | The broker in `CLOUDAMQP_URL` is unreachable. Run `just up`, fix the URL, or empty it to disable RabbitMQ. |
+| `just: command not found` | Install just, or run the commands from the `justfile` directly. |
+| `air: command not found` / `goose: command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
+| `just up` fails on a port | Something already listens on 5432, 3306, 5672 or 15672. Stop it or change the port mapping in `docker-compose.yml`. |
+| A generated project does not compile | A library changed its API since the template was written. Run `scripts/smoke.sh` to find which combination, and fix the template in `cmd/gokick/main.go`. |

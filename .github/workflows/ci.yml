@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: go vet
+        run: go vet ./...
+      - name: Build
+        run: go build -o bin/gokick ./cmd/gokick
+      - name: Check install.sh syntax
+        run: sh -n install.sh
+      # Generate one project offline and check that every generated Go file parses.
+      - name: Generate a project
+        run: |
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/bin/gokick" new demo -y -no-tidy -no-git
+          test -z "$(gofmt -l demo)"
+      - name: Cross-compile
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            GOOS="${target%/*}" GOARCH="${target#*/}" go build -o /dev/null ./cmd/gokick
+          done
