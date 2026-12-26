@@ -59,7 +59,7 @@ type project struct {
 	RabbitMQ           bool
 	Redis              bool
 	OpenSearch         bool
-	Migrations         bool   // goose SQL migrations
+	Migrations         bool   // goose SQL migrations, or Atlas with ent
 	GoVersion          string // e.g. "1.25", used for the Docker image tag
 }
 
@@ -68,6 +68,12 @@ var in = bufio.NewReader(os.Stdin)
 // sqlDB reports whether the project uses a SQL database, which is what the
 // data layers and goose migrations apply to.
 func (p project) sqlDB() bool { return p.DB != "none" && p.DB != "mongodb" }
+
+// goose and atlas report which migration tool the project uses. ent projects
+// get Atlas, which writes each migration by comparing ent/schema with the
+// migrations already in the folder.
+func (p project) goose() bool { return p.Migrations && p.ORM != "ent" }
+func (p project) atlas() bool { return p.Migrations && p.ORM == "ent" }
 
 // version is set by the release build: go build -ldflags "-X main.version=v1.2.3".
 var version = "dev"
@@ -93,7 +99,7 @@ func main() {
 		fRabbit    = flag.String("rabbitmq", "", "include RabbitMQ / CloudAMQP client: yes|no")
 		fRedis     = flag.String("redis", "", "include Redis client: yes|no")
 		fSearch    = flag.String("opensearch", "", "include OpenSearch client: yes|no")
-		fMigrate   = flag.String("migrations", "", "add goose SQL migrations: yes|no (SQL databases only, not offered with ent)")
+		fMigrate   = flag.String("migrations", "", "add SQL migrations: yes|no (goose, or Atlas with -orm ent; SQL databases only)")
 		fYes       = flag.Bool("y", false, "accept defaults for everything not set by a flag")
 		fNoTidy    = flag.Bool("no-tidy", false, "skip 'go mod tidy' (no network needed)")
 		fNoGit     = flag.Bool("no-git", false, "skip 'git init'")
@@ -156,8 +162,12 @@ func main() {
 	p.RabbitMQ = yesNo("rabbitmq", *fRabbit, "Include RabbitMQ client (CloudAMQP)?", true, *fYes)
 	p.Redis = yesNo("redis", *fRedis, "Include Redis client?", false, *fYes)
 	p.OpenSearch = yesNo("opensearch", *fSearch, "Include OpenSearch client?", false, *fYes)
-	if p.sqlDB() && p.ORM != "ent" {
-		p.Migrations = yesNo("migrations", *fMigrate, "Add SQL migrations (goose)?", true, *fYes)
+	if p.sqlDB() {
+		label := "Add SQL migrations (goose)?"
+		if p.ORM == "ent" {
+			label = "Add migrations generated from the ent schema (Atlas)?"
+		}
+		p.Migrations = yesNo("migrations", *fMigrate, label, true, *fYes)
 	}
 	p.GoVersion = goMinorVersion()
 
@@ -207,14 +217,23 @@ func main() {
 	if !tidied {
 		fmt.Println("  go mod tidy")
 	}
-	fmt.Println("  just setup     # installs air" + map[bool]string{true: " and goose"}[p.Migrations])
+	fmt.Println("  just setup     # installs air" + map[bool]string{true: " and goose"}[p.goose()])
 	if p.compose() != "" {
 		fmt.Println("  just up        # starts local services from docker-compose.yml")
+	}
+	if p.atlas() {
+		fmt.Println("  just migrate-new init   # writes the first migration from ent/schema (needs the Atlas CLI)")
 	}
 	if p.Migrations {
 		fmt.Println("  just migrate   # applies migrations/")
 	}
 	fmt.Println("  just dev       # live reload on http://localhost:8080/healthz")
+	if p.atlas() {
+		fmt.Println("\nMigrations use the Atlas CLI: brew install ariga/tap/atlas, or see https://atlasgo.io/docs")
+	}
+	if p.DB == "mongodb" {
+		fmt.Println("\nNo migration tool is set up for MongoDB. README.md shows how to add golang-migrate if you want one.")
+	}
 	if p.RabbitMQ {
 		fmt.Println("\n.env points RabbitMQ at the local container; put your CloudAMQP URL in CLOUDAMQP_URL to use the hosted broker.")
 	}
@@ -383,7 +402,12 @@ func (p project) files() map[string]string {
 		f["docker-compose.yml"] = c
 		f["justfile"] += tplJustCompose
 	}
-	if p.Migrations {
+	if p.atlas() {
+		f["justfile"] = strings.Replace(f["justfile"], "    go mod download\n",
+			"    go mod download\n    @command -v atlas >/dev/null || echo \"Migrations need the Atlas CLI: brew install ariga/tap/atlas, or see https://atlasgo.io/docs\"\n", 1)
+		f["justfile"] += strings.ReplaceAll(tplJustAtlas, "__ATLAS_DEV__", atlasURLs[p.DB].dev)
+	}
+	if p.goose() {
 		m := migrations[p.DB]
 		f["migrations/00001_init.sql"] = m.sql
 		f["justfile"] = strings.Replace(f["justfile"], "    go mod download\n",
@@ -531,6 +555,9 @@ func (p project) envFile() string {
 		// can resolve to ::1, which some Docker runtimes forward over IPv6.
 		s += "\n# The path names the database the app uses.\nDATABASE_URL=mongodb://127.0.0.1:27017/__APP__\n"
 	}
+	if p.atlas() {
+		s += "\n# The same database in the URL form the Atlas CLI takes (just migrate).\nATLAS_URL=" + atlasURLs[p.DB].url + "\n"
+	}
 	s += "\n# Feature flags: one bool per flag in internal/config (Features struct)\nFEATURE_EXAMPLE=false\n"
 	if p.RabbitMQ {
 		s += "\n# Local broker from docker-compose.yml. For the hosted one, paste the URL from the\n# CloudAMQP console (amqps://user:pass@host/vhost). Empty disables RabbitMQ.\nCLOUDAMQP_URL=amqp://guest:guest@localhost:5672\n"
@@ -581,7 +608,8 @@ import (
 
 // Open connects, pings and returns the generated ent client.
 // Schemas live in ent/schema; run "just generate" after changing them.
-// To create tables in development: client.Schema.Create(ctx).
+// Tables come from the migrations (just migrate-new, just migrate). In a
+// project without them, create tables with client.Schema.Create(ctx).
 func Open(url string) (*ent.Client, error) {
 	db, err := sql.Open("` + d.name + `", url)
 	if err != nil {
@@ -739,15 +767,28 @@ func (p project) readme() string {
 	if p.OpenSearch {
 		s += "- Search: OpenSearch (opensearch-project/opensearch-go)\n"
 	}
-	if p.Migrations {
+	if p.goose() {
 		s += "- Migrations: goose (migrations/)\n"
+	}
+	if p.atlas() {
+		s += "- Migrations: Atlas, generated from ent/schema (migrations/)\n"
 	}
 	run := "    just setup   # one-time: install tools, download modules\n"
 	if p.compose() != "" {
 		run += "    just up      # start local services (docker compose)\n"
 	}
+	if p.atlas() {
+		run += "    just migrate-new init # first time: write a migration from ent/schema\n"
+	}
 	if p.Migrations {
 		run += "    just migrate # apply migrations\n"
+	}
+	extra := ""
+	if p.atlas() {
+		extra = readmeAtlas
+	}
+	if p.DB == "mongodb" {
+		extra = strings.ReplaceAll(readmeMongoMigrations, "§", "`")
 	}
 	return s + `- Config: .env via godotenv, parsed and validated by caarlos0/env
 - Logging: zerolog
@@ -771,9 +812,60 @@ Health check: http://localhost:8080/healthz
     internal/cache/     Redis client (if selected)
     internal/search/    OpenSearch client (if selected)
     ent/schema/         ent schemas (if selected); "just generate" rebuilds ent/
-    migrations/         goose SQL migrations (if selected)
-`
+    migrations/         SQL migrations (if selected)
+` + extra
 }
+
+const readmeAtlas = `
+## Migrations
+
+Migrations are SQL files in migrations/, written by the
+[Atlas CLI](https://atlasgo.io/docs) from the ent schema. Install it with
+"brew install ariga/tap/atlas" or "curl -sSf https://atlasgo.sh | sh".
+
+    # edit ent/schema, then:
+    just generate
+    just migrate-new add_orders   # compares ent/schema with migrations/ and writes the difference
+    just migrate                  # applies pending migrations to ATLAS_URL
+
+Review each generated file before applying it. "just migrate-new" needs a
+scratch database to work out the difference; the justfile gives Atlas a
+"--dev-url" for that, which for Postgres and MySQL starts a throwaway Docker
+container. ATLAS_URL in .env is the same database as DATABASE_URL, in the URL
+form Atlas takes.
+`
+
+// Uses § for backticks, like configGo.
+const readmeMongoMigrations = `
+## Migrations
+
+MongoDB has no schema to migrate, so no migration tool is set up. If you want
+versioned changes for indexes, validators or data fixes,
+[golang-migrate](https://github.com/golang-migrate/migrate) is the tool to
+use: it supports MongoDB and takes the same DATABASE_URL.
+
+    go install -tags 'mongodb' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+
+    migrate create -ext json -dir migrations -seq add_users_email_index
+    migrate -path migrations -database "$DATABASE_URL" up
+    migrate -path migrations -database "$DATABASE_URL" down 1
+
+Each migration is a pair of JSON files holding a list of database commands.
+§000001_add_users_email_index.up.json§:
+
+    [
+      {
+        "createIndexes": "users",
+        "indexes": [{ "key": { "email": 1 }, "name": "users_email_unique", "unique": true }]
+      }
+    ]
+
+§000001_add_users_email_index.down.json§:
+
+    [
+      { "dropIndexes": "users", "index": "users_email_unique" }
+    ]
+`
 
 // configGo builds internal/config. Struct tags need backticks, which cannot
 // sit inside a raw string, so the template uses § and swaps it afterwards.
@@ -933,6 +1025,35 @@ migrate-status:
 migrate-new name:
     goose -dir migrations -s create {{name}} sql
 `
+
+// The Atlas recipes for ent projects. Atlas reads the ent schema, replays
+// migrations/ on the scratch database behind --dev-url, and writes the
+// difference as a new SQL file.
+const tplJustAtlas = `
+# write a migration from the ent schema: just migrate-new add_orders
+migrate-new name:
+    atlas migrate diff {{name}} --dir "file://migrations" --to "ent://ent/schema" --dev-url "__ATLAS_DEV__"
+
+# apply pending migrations
+migrate:
+    atlas migrate apply --dir "file://migrations" --url "$ATLAS_URL"
+
+# roll back the last migration
+migrate-down:
+    atlas migrate down --dir "file://migrations" --url "$ATLAS_URL" --dev-url "__ATLAS_DEV__"
+
+migrate-status:
+    atlas migrate status --dir "file://migrations" --url "$ATLAS_URL"
+`
+
+// atlasURLs holds, per database, the default ATLAS_URL and the scratch
+// database Atlas uses to compute a migration. The docker:// ones start a
+// throwaway container matching the image in docker-compose.yml.
+var atlasURLs = map[string]struct{ url, dev string }{
+	"postgres": {"postgres://postgres:postgres@localhost:5432/__APP__?sslmode=disable", "docker://postgres/17/dev?search_path=public"},
+	"mysql":    {"mysql://root:root@localhost:3306/__APP__", "docker://mysql/8.4/dev"},
+	"sqlite":   {"sqlite://__APP__.db?_fk=1", "sqlite://file?mode=memory&_fk=1"},
+}
 
 // migrations holds the goose driver name and a starter migration per database.
 var migrations = map[string]struct{ driver, sql string }{
