@@ -32,7 +32,9 @@ jobs:
           "$GITHUB_WORKSPACE/bin/gomint" new demo -y -no-tidy -no-git
           "$GITHUB_WORKSPACE/bin/gomint" new demo2 -y -no-tidy -no-git -db mongodb -redis yes -opensearch yes
           "$GITHUB_WORKSPACE/bin/gomint" new demo3 -y -no-tidy -no-git -orm pgx -sqlc yes
-          test -z "$(gofmt -l demo demo2 demo3)"
+          "$GITHUB_WORKSPACE/bin/gomint" new demo4 -y -no-tidy -no-git -framework fiber -testcontainers yes
+          test -z "$(gofmt -l demo demo2 demo3 demo4)"
+          test -x demo/.githooks/pre-commit
       - name: Cross-compile
         env:
           CGO_ENABLED: "0"
