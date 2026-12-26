@@ -86,7 +86,7 @@ generated are not touched.
 | Go | building and running | yes |
 | [just](https://github.com/casey/just) | the task runner (`just dev`, `just migrate`, ...) | yes, or run the commands in the `justfile` by hand |
 | Docker with Compose | `just up` (local database and other services), `just docker-build` | only for those recipes |
-| air, goose | live reload, migrations | installed for you by `just setup` |
+| air, golangci-lint, goose, sqlc | live reload, lint, migrations, query code | installed for you by `just setup` |
 | [Atlas CLI](https://atlasgo.io/docs) | migrations in an ent project | only with `-orm ent` and migrations; install it yourself (`brew install ariga/tap/atlas`) |
 
 ## Quick start
@@ -112,7 +112,7 @@ value in brackets.
 Then:
 
     cd myapp
-    just setup      # installs air (and goose), downloads modules
+    just setup      # installs air and golangci-lint (and goose, sqlc), downloads modules, turns on the pre-commit hook
     just up         # starts the local services in Docker
     just migrate    # applies migrations/
     just dev        # live reload; open http://localhost:8080/healthz
@@ -123,6 +123,8 @@ Non-interactive:
         -rabbitmq yes -migrations yes -module github.com/you/myapp
 
     gomint new myapp -db mongodb -redis yes -opensearch yes -y
+
+    gomint new myapp -orm pgx -sqlc yes -y
 
     gomint new myapp -y      # every default, no questions
 
@@ -141,11 +143,14 @@ with that name already exists. Flags can go before or after the name.
 | `-module` | any Go module path | the project name | e.g. `github.com/you/myapp` |
 | `-framework` | `nethttp`, `chi`, `gin`, `echo`, `echo5`, `fiber` | `nethttp` | |
 | `-db` | `postgres`, `mysql`, `sqlite`, `mongodb`, `none` | `postgres` | |
-| `-orm` | `sql`, `sqlx`, `gorm`, `bun`, `ent` | `sql` | SQL databases only; ignored with `-db mongodb` or `-db none` |
+| `-orm` | `sql`, `pgx`, `sqlx`, `gorm`, `bun`, `ent` | `sql` | SQL databases only; ignored with `-db mongodb` or `-db none`. `pgx` needs `-db postgres` |
+| `-sqlc` | `yes`, `no` | `no` | only with `-orm sql` or `-orm pgx` |
 | `-rabbitmq` | `yes`, `no` | `yes` | |
 | `-redis` | `yes`, `no` | `no` | |
 | `-opensearch` | `yes`, `no` | `no` | |
 | `-migrations` | `yes`, `no` | `yes` | SQL databases only; goose, or Atlas with `-orm ent` |
+| `-tests` | `yes`, `no` | `yes` | handler tests in `internal/server` |
+| `-testcontainers` | `yes`, `no` | `no` | only with `-tests yes` and `-db postgres`, `mysql` or `mongodb` |
 | `-y` | | | accept the default for everything not set by a flag |
 | `-no-tidy` | | | skip `go mod tidy` and ent code generation (works offline) |
 | `-no-git` | | | skip `git init` |
@@ -167,8 +172,9 @@ asked for the rest.
 | `fiber` | `github.com/gofiber/fiber/v2` | |
 
 Every choice produces the same `server` package API (`New`, `Start`,
-`Shutdown`), a request-logging middleware that writes through zerolog, panic
-recovery where the framework has it, and `GET /healthz`.
+`Shutdown`), the same three routes (`GET /healthz`, `/readyz`, `/version`)
+and the same request handling, described under
+[Requests and errors](#requests-and-errors).
 
 ### Database
 
@@ -197,6 +203,7 @@ For the SQL databases (`postgres`, `mysql`, `sqlite`):
 | Key | Library | `database.Open` returns |
 | --- | --- | --- |
 | `sql` | `database/sql` | `*sql.DB` |
+| `pgx` | `github.com/jackc/pgx/v5/pgxpool` (Postgres only) | `*pgxpool.Pool` |
 | `sqlx` | `github.com/jmoiron/sqlx` | `*sqlx.DB` |
 | `gorm` | `gorm.io/gorm` with the matching `gorm.io/driver/*` (SQLite uses `github.com/glebarez/sqlite`, which needs no cgo) | `*gorm.DB` |
 | `bun` | `github.com/uptrace/bun` with the matching dialect | `*bun.DB` |
@@ -206,6 +213,29 @@ With `ent`, the tool writes an example schema to `ent/schema/user.go`, runs
 ent's code generator, and adds `just generate`. Edit or add schemas, then run
 `just generate` again. With SQLite the default URL adds
 `?_pragma=foreign_keys(1)`, which ent's schema migration requires.
+
+`sql` with Postgres also runs on pgx, but through its `database/sql` adapter.
+Pick `pgx` to use pgx directly: Postgres types without conversion, batches,
+`COPY`, `LISTEN/NOTIFY`, and rows mapped into structs with
+`pgx.CollectRows`. It is offered only when the database is Postgres.
+
+### sqlc
+
+[sqlc](https://sqlc.dev) generates typed Go from SQL queries. It is offered
+with the `sql` and `pgx` data layers and is off by default. With it, the
+project gets:
+
+| File | Purpose |
+| --- | --- |
+| `sqlc.yaml` | sqlc settings: the database engine, where the schema and queries are, and for `pgx` the `pgx/v5` output |
+| `db/queries/users.sql` | example queries for the `users` table |
+| `db/schema.sql` | the table definitions, written only when the project has no migrations |
+| `internal/store/` | the generated package, written by `just generate` |
+
+With goose migrations, sqlc reads the table definitions from `migrations/`,
+so the schema lives in one place. `just setup` installs sqlc and
+`just generate` runs it. If sqlc is already on your PATH when you run
+`gomint new`, the tool generates `internal/store/` straight away.
 
 ### RabbitMQ
 
@@ -266,13 +296,23 @@ and an example migration.
       cmd/myapp/main.go              entry point
       internal/config/config.go      settings
       internal/logger/logger.go      zerolog setup
-      internal/server/server.go      HTTP server and routes
+      internal/server/server.go      HTTP server, routes and middleware
+      internal/server/common.go      readiness checks, error format, request IDs
+      internal/server/server_test.go handler tests (with tests)
+      internal/version/version.go    version and commit, set at build time
+      internal/database/database_integration_test.go   database test in Docker (with testcontainers)
+      .golangci.yml                  golangci-lint settings
+      .githooks/pre-commit           runs the linter before each commit
       internal/database/database.go  database connection        (with a database)
       internal/queue/rabbitmq.go     RabbitMQ client            (with RabbitMQ)
       internal/cache/redis.go        Redis client               (with Redis)
       internal/search/opensearch.go  OpenSearch client          (with OpenSearch)
       ent/schema/user.go             example schema             (with ent)
       ent/generate.go                go:generate directive      (with ent)
+      sqlc.yaml                      sqlc settings              (with sqlc)
+      db/queries/users.sql           example queries            (with sqlc)
+      db/schema.sql                  table definitions          (with sqlc, no migrations)
+      internal/store/                generated query code       (with sqlc, after `just generate`)
       migrations/00001_init.sql      starter migration          (with goose migrations)
       docker-compose.yml             local database and other services
       Dockerfile  .dockerignore
@@ -291,11 +331,11 @@ database, and no RabbitMQ, Redis or OpenSearch).
 Runs in this order:
 
 1. Load and validate config. On error it prints the problem and exits.
-2. Create the logger.
+2. Create the logger and log the version and commit.
 3. Open the database and ping it. A failure is fatal.
 4. Connect to RabbitMQ if `CLOUDAMQP_URL` is set; otherwise log a warning and carry on.
 5. Connect to Redis (`REDIS_URL`) and OpenSearch (`OPENSEARCH_URL`) the same way.
-6. Start the HTTP server.
+6. Start the HTTP server, handing it one readiness check per dependency that connected.
 7. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period.
 
 ### Configuration
@@ -343,7 +383,78 @@ a flag needs a restart. There is no per-user targeting.
 
 `logger.New` returns a `zerolog.Logger` with timestamps. Use it as
 `log.Info().Str("key", value).Msg("message")`. Each HTTP request is logged
-with method, path, duration and, where the framework exposes it, status.
+with its request ID, method, path, status and duration.
+
+### Requests and errors
+
+Every framework gets the same four things on every request:
+
+| What | How |
+| --- | --- |
+| Request ID | taken from the `X-Request-ID` header or generated, and sent back in the response |
+| Logger | carries the request ID; get it with `zerolog.Ctx(ctx)` from the request's context |
+| Deadline | `REQUEST_TIMEOUT` (default `30s`) is set on the request's context. It does not cut the response off: code that passes the context to database and HTTP calls stops when it expires |
+| Panic recovery | the panic is logged and answered with a 500 |
+
+Errors use RFC 9457 problem JSON, sent as `application/problem+json`:
+
+    {"type":"about:blank","title":"Not Found","status":404}
+
+That covers recovered panics and unknown routes, and in echo and fiber every
+error a handler returns, so there a handler returns
+`echo.NewHTTPError(status, detail)` or `fiber.NewError(status, detail)`. In
+the other frameworks, call `server.WriteProblem(w, status, detail)`.
+
+echo, echo v5 and fiber recover panics with their own middleware, and gin
+with its own recovery hook. The request ID, logger and deadline are a small
+hand-written middleware in every framework, so they behave the same.
+
+### Health, readiness and version
+
+| Route | Answers |
+| --- | --- |
+| `GET /healthz` | 200 while the process is up |
+| `GET /readyz` | 200 when every connected dependency answers a ping within 2 seconds, otherwise 503. The body names each check as `ok` or `fail`; the error itself goes to the log |
+| `GET /version` | the version and commit the binary was built from |
+
+`/readyz` checks the database, RabbitMQ, Redis and OpenSearch, whichever the
+project has. A service that is switched off by an empty URL is not checked.
+
+`just build` and `just docker-build` stamp the version from
+`git describe --tags --always --dirty` and the short commit hash into
+`internal/version`. A plain `go run` or `just dev` reports `dev` and `none`.
+
+### Lint and the pre-commit hook
+
+`.golangci.yml` configures golangci-lint v2 with `errcheck`, `gosec`,
+`govet`, `ineffassign`, `revive`, `staticcheck` and `unused`, and the
+formatters `gofumpt` and `goimports`. Generated code (ent, sqlc) is skipped.
+
+`.githooks/pre-commit` runs `golangci-lint run` on the whole project before
+each commit. `just setup` turns it on with
+`git config core.hooksPath .githooks`, so each clone needs `just setup` once.
+`git commit --no-verify` skips it for one commit.
+
+### Tests
+
+With `-tests yes`, `internal/server/server_test.go` checks `/healthz`,
+`/readyz` with a passing and a failing check, and the request ID. It calls
+the router directly, without opening a port, and uses the standard library
+only.
+
+With `-testcontainers yes`, `internal/database/database_integration_test.go`
+starts the project's database in Docker, using the same image as
+`docker-compose.yml`, and opens it with `database.Open`:
+
+| Project | What the test does |
+| --- | --- |
+| goose migrations | applies `migrations/`, then counts the rows in `users` |
+| ent | creates the tables from `ent/schema`, then counts users |
+| SQL database without migrations | opens and pings |
+| MongoDB | opens, pings, and counts the documents in `users` |
+
+The file has the `integration` build tag, so `just test` skips it and
+`just test-integration` runs it. It needs Docker running.
 
 ### Database
 
@@ -358,6 +469,27 @@ at most 10 connections:
 users := db.Collection("users")
 _, err := users.InsertOne(ctx, bson.M{"email": "a@example.com"})
 ```
+
+With `pgx`, `database.Open(url)` returns a `*pgxpool.Pool` with at most 10
+connections and the same 30 minute lifetime:
+
+```go
+rows, _ := pool.Query(ctx, "SELECT id, email FROM users")
+users, err := pgx.CollectRows(rows, pgx.RowToStructByName[User])
+```
+
+### Queries with sqlc
+
+```go
+q := store.New(db) // the *sql.DB or *pgxpool.Pool from database.Open
+
+user, err := q.CreateUser(ctx, "a@example.com")
+user, err = q.GetUser(ctx, user.ID)
+users, err := q.ListUsers(ctx)
+```
+
+Each `-- name: GetUser :one` comment in `db/queries/` becomes a method. On
+MySQL, which has no `RETURNING`, `CreateUser` returns a `sql.Result`.
 
 ### RabbitMQ client
 
@@ -427,22 +559,23 @@ only.
 | Recipe | Does | Present when |
 | --- | --- | --- |
 | `just` | lists recipes | always |
-| `just setup` | installs air (and goose), downloads modules; with ent migrations, says so if the Atlas CLI is missing | always |
+| `just setup` | installs air and golangci-lint (and goose, sqlc) at fixed versions, downloads modules, turns on the pre-commit hook; with ent migrations, says so if the Atlas CLI is missing | always |
 | `just dev` | runs with live reload (air) | always |
 | `just run` | runs once | always |
-| `just build` | compiles to `bin/<name>` | always |
+| `just build` | compiles to `bin/<name>`, with the version and commit from git stamped in | always |
 | `just test` | `go test ./...` | always |
-| `just lint` | `go vet ./...` | always |
-| `just fmt` | `gofmt -w .` | always |
+| `just test-integration` | `go test -tags integration ./...`, which also starts the database in Docker | testcontainers |
+| `just lint` | `golangci-lint run` | always |
+| `just fmt` | `golangci-lint fmt` (gofumpt, goimports) | always |
 | `just tidy` | `go mod tidy` | always |
-| `just docker-build` | builds the image | always |
+| `just docker-build` | builds the image, tagged with the version and `latest` | always |
 | `just docker-run` | builds, then runs the image with `.env` on port 8080 | always |
 | `just up` / `just down` | start / stop local services | compose file exists |
 | `just migrate` | applies pending migrations | migrations |
 | `just migrate-down` | rolls back the last migration | migrations |
 | `just migrate-status` | shows applied and pending migrations | migrations |
 | `just migrate-new <name>` | goose: creates the next numbered, empty SQL migration. Atlas: writes a migration from the ent schema | migrations |
-| `just generate` | regenerates the ent client | ent |
+| `just generate` | regenerates the ent client, or `internal/store/` with sqlc | ent, or sqlc |
 
 The justfile loads `.env`, so recipes see `DATABASE_URL` and the rest.
 
@@ -458,7 +591,9 @@ is the Go version on the machine that ran `gomint`, and produces a static
 binary (`CGO_ENABLED=0`). The final stage is
 `gcr.io/distroless/static-debian12:nonroot` with only the binary, running as a
 non-root user with `APP_ENV=production` and port 8080 exposed. Pass settings
-as environment variables; `.env` is not copied into the image.
+as environment variables; `.env` is not copied into the image. The `VERSION`
+and `COMMIT` build arguments are stamped into the binary; `just docker-build`
+passes them.
 
 ## Working in a generated project
 
@@ -474,6 +609,10 @@ pass it to the server yet. Add a parameter to `server.New` and pass `db` from
     just migrate-new add_orders     # creates migrations/0000N_add_orders.sql
     # edit the file: SQL under "-- +goose Up" and "-- +goose Down"
     just migrate
+
+**Add a query (sqlc).** Add it to a file in `db/queries/` with a
+`-- name: ListOrders :many` comment, then run `just generate`. After a new
+migration, run `just generate` too, so the generated structs match the tables.
 
 **Add an entity (ent).** Add a schema file in `ent/schema/`, then:
 
@@ -510,6 +649,7 @@ reachable hosts.
 4. Runs `go mod init <module>`.
 5. Runs `gofmt -w .` on the new project.
 6. With ent: runs `go run -mod=mod entgo.io/ent/cmd/ent generate ./ent/schema`.
+   With sqlc: runs `sqlc generate`, if sqlc is on the PATH.
 7. Runs `go mod tidy`, which downloads the libraries the generated code imports and writes `go.sum`.
 8. Runs `git init`, if git is installed.
 9. Prints the next commands.
@@ -532,6 +672,7 @@ Everything is in `cmd/gomint/main.go`:
 | Templates that vary by choice | `mainGo`, `configGo`, `databaseGo`, `compose`, `envFile`, `readme` |
 | Static templates | `tpl*` constants (`tplMongo`, `tplQueue`, `tplCache`, `tplSearch`, ...), `servers`, `migrations` |
 | Migration recipes | `tplJustMigrate` (goose), `tplJustAtlas` and `atlasURLs` (ent) |
+| sqlc | `tplSqlcYAML`, `sqlcQueries`, `tplJustSqlc` |
 | Compose services | `compose*` constants |
 
 Templates are Go strings. `__APP__`, `__MODULE__` and `__GOVERSION__` are
@@ -540,13 +681,13 @@ and swap it afterwards, because a Go raw string cannot contain a backtick.
 
 **Add a framework.** Add an entry to `frameworks` and a template to the
 `servers` map under the same key. The template must define `Server`,
-`New(log zerolog.Logger) *Server`, `Start(addr string) error` and
+`New(log zerolog.Logger, opts Options) *Server`, `Start(addr string) error` and
 `Shutdown(ctx context.Context) error`.
 
 **Add a SQL database.** Add an entry to `databases`, a row to the driver table in
 `databaseGo`, a default URL in `envFile`, a service in `compose` if it needs a
-container, a starter migration in `migrations`, and for ent an entry in
-`atlasURLs`. A database that is not
+container, a starter migration in `migrations`, example queries in
+`sqlcQueries`, and for ent an entry in `atlasURLs`. A database that is not
 SQL also needs its own template, as `tplMongo` has, and an exclusion in
 `project.sqlDB`.
 
@@ -560,14 +701,18 @@ that defines `Open(url string)` and `Close(...)`.
 Build and test:
 
     go build -o bin/gomint ./cmd/gomint
-    scripts/smoke.sh quick     # 15 representative projects
-    scripts/smoke.sh           # every framework x database x data layer, plus Redis and OpenSearch
+    scripts/smoke.sh quick     # 28 representative projects
+    scripts/smoke.sh           # every framework x database x data layer, plus Redis, OpenSearch and sqlc
 
-`smoke.sh` generates each project with real `go mod tidy`, then runs
-`go build ./...` and `go vet ./...` in it. Output goes to `.smoke/`, with one
-log per project. It needs network access and takes a while on a cold module
+`smoke.sh` generates each project with real `go mod tidy`, then builds it,
+vets it (including the integration test files, which are compiled but not
+run) and runs its tests. With golangci-lint on your PATH it also lints each
+project, which is the only check that the templates pass the generated lint
+settings. Output goes to `.smoke/`, with one log per project. It needs network access and takes a while on a cold module
 cache. Run it after changing any template: the templates are only strings
-here, so nothing else compiles them.
+here, so nothing else compiles them. The sqlc projects only compile their
+generated code when sqlc is on your PATH; without it they pass on the
+hand-written files alone.
 
 ## CI and releases
 
@@ -575,7 +720,7 @@ GitHub Actions, in `.github/workflows/`.
 
 | Workflow | When | Does |
 | --- | --- | --- |
-| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates two projects offline and checks their Go files parse, cross-compiles for every release target |
+| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates four projects offline and checks their Go files parse, cross-compiles for every release target |
 | `release.yml` | tags `v*` | runs the CI checks, builds `gomint` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
 
 To cut a release:
@@ -605,9 +750,11 @@ locally before tagging.
 | App exits with `connect database` | The database is not running. Run `just up`. |
 | App exits with `connect rabbitmq` | The broker in `CLOUDAMQP_URL` is unreachable. Run `just up`, fix the URL, or empty it to disable RabbitMQ. |
 | `just: command not found` | Install just, or run the commands from the `justfile` directly. |
+| `internal/store` does not exist, or its structs are out of date | It is generated. Run `just generate` after `just setup`, and again after changing a query or the schema. |
+| `-orm pgx needs -db postgres` | pgx talks to Postgres only. Pick another data layer for MySQL or SQLite. |
 | `atlas: command not found` | An ent project's migrations need the Atlas CLI: `brew install ariga/tap/atlas`, or see the [Atlas docs](https://atlasgo.io/docs). |
 | `just migrate-new` fails in an ent project | Atlas could not start its scratch database. For Postgres and MySQL, Docker must be running. |
-| `air: command not found` / `goose: command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
+| `air`, `golangci-lint`, `goose` or `sqlc`: `command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
 | App exits with `connect redis` or `connect opensearch` | The server in `REDIS_URL` or `OPENSEARCH_URL` is unreachable. Run `just up`, fix the URL, or empty it to disable that client. |
 | MongoDB: `connect database` with `connection reset by peer` on `[::1]` | The URL uses `localhost`, which resolved to IPv6. Use `127.0.0.1`. |
 | `just up` fails on a port | Something already listens on one of 5432, 3306, 27017, 5672, 15672, 6379 or 9200. Stop it or change the port mapping in `docker-compose.yml` and the matching URL in `.env`. |

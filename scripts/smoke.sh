@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Generates a project for each framework / database / data-layer combination,
-# plus one with the Redis and OpenSearch clients, and compiles it.
+# plus one with the Redis and OpenSearch clients, a few with sqlc and a few
+# with the testcontainers test. Each project is compiled (the integration
+# tests too, without being run), vetted, and its own tests are run.
+# When golangci-lint is on the PATH, each project is linted as well.
+# The sqlc projects only compile their generated code when sqlc is on the PATH.
 # Usage: scripts/smoke.sh [quick]
 #   quick = one project per framework and per data layer instead of the full matrix.
 set -uo pipefail
@@ -12,29 +16,49 @@ work="$root/.smoke"
 rm -rf "$work" && mkdir -p "$work" && cd "$work" || exit 1
 
 pass=0; fail=0; failed=()
+lint=true
+command -v golangci-lint >/dev/null 2>&1 && lint="golangci-lint run"
 check() { # framework db orm [suffix extra-flags...]
   local f="$1" d="$2" o="$3" suffix="${4:-}"
   shift 3; [ $# -gt 0 ] && shift
   local name="p-$f-$d-$o${suffix:+-$suffix}"
   if "$bin" new "$name" -y -no-git -framework "$f" -db "$d" -orm "$o" "$@" >"$name.log" 2>&1 \
-     && (cd "$name" && go build ./... && go vet ./...) >>"$name.log" 2>&1; then
+     && (cd "$name" && go build ./... && go vet -tags integration ./... && go test ./... && $lint) >>"$name.log" 2>&1; then
     pass=$((pass+1)); echo "ok    $f $d $o $*"
   else
     fail=$((fail+1)); failed+=("$name"); echo "FAIL  $f $d $o $*   (see .smoke/$name.log)"
   fi
 }
 
+# Options that do not depend on the framework: checked once in either mode.
+common() {
+  check nethttp postgres sql extras -redis yes -opensearch yes
+  check nethttp postgres pgx sqlc -sqlc yes
+  check nethttp postgres sql sqlc -sqlc yes
+  check nethttp mysql sql sqlc -sqlc yes
+  check nethttp sqlite sql sqlc-noschema -sqlc yes -migrations no
+  check nethttp postgres sql notests -tests no
+  check nethttp postgres sql tc -testcontainers yes
+  check nethttp postgres pgx tc -testcontainers yes
+  check nethttp postgres ent tc -testcontainers yes
+  check nethttp postgres gorm tc-nomig -testcontainers yes -migrations no
+  check nethttp mysql sql tc -testcontainers yes
+  check nethttp mysql bun tc -testcontainers yes
+  check nethttp mongodb sql tc -testcontainers yes
+}
+
 if [ "${1:-}" = quick ]; then
   for f in nethttp chi gin echo echo5 fiber; do check "$f" postgres sql; done
   for o in sqlx gorm bun ent; do check nethttp postgres "$o"; done
   check nethttp mysql gorm; check nethttp sqlite ent; check nethttp none sql
-  check nethttp mongodb sql
-  check nethttp postgres sql extras -redis yes -opensearch yes
+  check nethttp mongodb sql; check nethttp postgres pgx
+  common
 else
-  check nethttp postgres sql extras -redis yes -opensearch yes
+  common
   for f in nethttp chi gin echo echo5 fiber; do
     check "$f" none sql
     check "$f" mongodb sql
+    check "$f" postgres pgx
     for d in postgres mysql sqlite; do
       for o in sql sqlx gorm bun ent; do check "$f" "$d" "$o"; done
     done
