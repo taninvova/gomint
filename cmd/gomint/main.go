@@ -6,7 +6,7 @@
 //
 // Always included: godotenv + typed/validated config (.env), zerolog, air
 // (.air.toml), justfile, Dockerfile, env-based feature flags, golangci-lint
-// with a pre-commit hook, /healthz, /readyz and /version, request IDs and
+// with a pre-commit hook, /health, /health/live, /ready and /version, request IDs and
 // RFC 9457 error bodies, and a docker-compose.yml for the local services. Prompted: web framework,
 // database (SQL or MongoDB), ORM / data layer, sqlc, OpenAPI routes (huma),
 // a gRPC service (buf + ConnectRPC), the RabbitMQ (CloudAMQP), Redis,
@@ -348,7 +348,7 @@ func main() {
 	if p.Migrations {
 		fmt.Println("  just migrate   # applies migrations/")
 	}
-	fmt.Println("  just dev       # live reload on http://localhost:8080/healthz")
+	fmt.Println("  just dev       # live reload on http://localhost:8080/health")
 	if p.Tests {
 		fmt.Println("  just test      # runs the tests")
 	}
@@ -817,7 +817,7 @@ func main() {
 	log := logger.New(cfg.LogLevel, cfg.AppEnv)
 	log.Info().Str("version", version.Version).Str("commit", version.Commit).Msg("starting")
 
-	// What /readyz checks: one entry per dependency that connected.
+	// What /health and /ready check: one entry per dependency that connected.
 	checks := map[string]server.Check{}
 ` + otelBlock + flagsBlock + lockerVar + dbBlock + mqBlock + cacheBlock + searchBlock + kafkaBlock + cronBlock + `
 	srv := server.New(log, server.Options{RequestTimeout: cfg.RequestTimeout, Checks: checks})
@@ -947,7 +947,7 @@ func Open(url string) (*ent.Client, error) {
 // conn is the connection under the ent client, kept for Ping.
 var conn *sql.DB
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, _ *ent.Client) error { return conn.PingContext(ctx) }
 
 func Close(c *ent.Client) { _ = c.Close() }
@@ -976,7 +976,7 @@ func Open(url string) (*sqlx.DB, error) {
 	return db, nil
 }
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, db *sqlx.DB) error { return db.PingContext(ctx) }
 
 func Close(db *sqlx.DB) { _ = db.Close() }
@@ -1009,7 +1009,7 @@ func Open(url string) (*gorm.DB, error) {
 	return gdb, nil
 }
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, gdb *gorm.DB) error {
 	db, err := gdb.DB()
 	if err != nil {
@@ -1053,7 +1053,7 @@ func Open(url string) (*bun.DB, error) {
 	return bun.NewDB(db, ` + d.bunDialect + `.New()), nil
 }
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, db *bun.DB) error { return db.PingContext(ctx) }
 
 func Close(db *bun.DB) { _ = db.Close() }
@@ -1085,7 +1085,7 @@ func Open(url string) (*sql.DB, error) {
 	return db, nil
 }
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, db *sql.DB) error { return db.PingContext(ctx) }
 
 func Close(db *sql.DB) { _ = db.Close() }
@@ -1250,8 +1250,9 @@ func (p project) readme() string {
 
 ## Endpoints
 
-    GET /healthz   the process is up
-    GET /readyz    every configured dependency answers; 503 names the one that does not
+    GET /health       every configured dependency answers; 503 names the one that does not
+    GET /ready        the same checks as /health
+    GET /health/live  the process is up; checks nothing else
     GET /version   the version and commit the binary was built from
 
 "just build" and the Dockerfile stamp the version from "git describe"; a plain
@@ -1824,7 +1825,7 @@ func (c *Client) Subscribe(ctx context.Context, queueName string, handle func(ct
 }
 
 // Ping reports whether the broker connection is up, waiting for a reconnect
-// until ctx runs out. /readyz uses it.
+// until ctx runs out. /health and /ready use it.
 func (c *Client) Ping(ctx context.Context) error {
 	_, err := c.c.Connection(ctx)
 	return err
@@ -1877,7 +1878,7 @@ func databaseName(url string) string {
 	return name
 }
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, db *mongo.Database) error { return db.Client().Ping(ctx, nil) }
 
 func Close(db *mongo.Database) {
@@ -1966,7 +1967,7 @@ func Connect(ctx context.Context, rawURL string) (*opensearchapi.Client, error) 
 	return client, nil
 }
 
-// Ping reports whether the cluster answers. /readyz uses it.
+// Ping reports whether the cluster answers. /health and /ready use it.
 func Ping(ctx context.Context, client *opensearchapi.Client) error {
 	resp, err := client.Ping(ctx, nil)
 	if err != nil {
@@ -2019,7 +2020,7 @@ func Open(url string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// Ping reports whether the database answers. /readyz uses it.
+// Ping reports whether the database answers. /health and /ready use it.
 func Ping(ctx context.Context, pool *pgxpool.Pool) error { return pool.Ping(ctx) }
 
 func Close(pool *pgxpool.Pool) { pool.Close() }
@@ -2242,7 +2243,7 @@ ENTRYPOINT ["/app"]
 // tplServerCommon is internal/server/common.go, the part of the server every
 // framework shares. Struct tags use § for backticks.
 const tplServerCommon = `
-// Readiness checks, the error format and request IDs shared by every route.
+// Health checks, the error format and request IDs shared by every route.
 package server
 
 import (
@@ -2251,6 +2252,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -2263,7 +2265,7 @@ type Options struct {
 	// RequestTimeout is the deadline set on every request's context. Pass that
 	// context to database and HTTP calls so they stop when it runs out.
 	RequestTimeout time.Duration
-	// Checks are run by /readyz. The key names the dependency.
+	// Checks are run by /health and /ready. The key names the dependency.
 	Checks map[string]Check
 }
 
@@ -2298,23 +2300,35 @@ func WriteProblem(w http.ResponseWriter, status int, detail string) {
 	_ = json.NewEncoder(w).Encode(NewProblem(status, detail))
 }
 
-// ready runs every check and returns the status and body for /readyz. A
-// failed check is logged with its error; the response only names it.
-func ready(ctx context.Context, checks map[string]Check) (int, map[string]any) {
+// checkHealth runs every check at the same time and returns the status and
+// body for /health and /ready. Each check gets 2 seconds. A failed check
+// is logged with its error; the response only names it.
+func checkHealth(ctx context.Context, checks map[string]Check) (int, map[string]any) {
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		results = make(map[string]string, len(checks))
+	)
 	status, state := http.StatusOK, "ok"
-	results := make(map[string]string, len(checks))
 	for name, check := range checks {
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := check(cctx)
-		cancel()
-		if err != nil {
-			zerolog.Ctx(ctx).Error().Err(err).Str("check", name).Msg("readiness check failed")
-			results[name] = "fail"
-			status, state = http.StatusServiceUnavailable, "unavailable"
-			continue
-		}
-		results[name] = "ok"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			err := check(cctx)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				zerolog.Ctx(ctx).Error().Err(err).Str("check", name).Msg("health check failed")
+				results[name] = "fail"
+				status, state = http.StatusServiceUnavailable, "unavailable"
+				return
+			}
+			results[name] = "ok"
+		}()
 	}
+	wg.Wait()
 	return status, map[string]any{"status": state, "checks": results}
 }
 
@@ -2420,12 +2434,14 @@ type Server struct{ http *http.Server }
 
 func New(log zerolog.Logger, opts Options) *Server {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		status, body := ready(r.Context(), opts.Checks)
+	health := func(w http.ResponseWriter, r *http.Request) {
+		status, body := checkHealth(r.Context(), opts.Checks)
 		writeJSON(w, status, body)
+	}
+	mux.HandleFunc("GET /health", health)
+	mux.HandleFunc("GET /ready", health)
+	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, versionInfo())
@@ -2471,12 +2487,14 @@ func New(log zerolog.Logger, opts Options) *Server {
 	r.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
 		WriteProblem(w, http.StatusMethodNotAllowed, "")
 	})
-	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	})
-	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		status, body := ready(r.Context(), opts.Checks)
+	health := func(w http.ResponseWriter, r *http.Request) {
+		status, body := checkHealth(r.Context(), opts.Checks)
 		writeJSON(w, status, body)
+	}
+	r.Get("/health", health)
+	r.Get("/ready", health)
+	r.Get("/health/live", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.Get("/version", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, versionInfo())
@@ -2533,12 +2551,14 @@ func New(log zerolog.Logger, opts Options) *Server {
 	r.NoRoute(func(c *gin.Context) {
 		WriteProblem(c.Writer, http.StatusNotFound, "")
 	})
-	r.GET("/healthz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
-	r.GET("/readyz", func(c *gin.Context) {
-		status, body := ready(c.Request.Context(), opts.Checks)
+	health := func(c *gin.Context) {
+		status, body := checkHealth(c.Request.Context(), opts.Checks)
 		c.JSON(status, body)
+	}
+	r.GET("/health", health)
+	r.GET("/ready", health)
+	r.GET("/health/live", func(c *gin.Context) {
+		c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.GET("/version", func(c *gin.Context) {
 		c.JSON(http.StatusOK, versionInfo())
@@ -2610,12 +2630,14 @@ func New(log zerolog.Logger, opts Options) *Server {
 			return nil
 		}
 	}, middleware.Recover())
-	e.GET("/healthz", func(c echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
-	})
-	e.GET("/readyz", func(c echo.Context) error {
-		status, body := ready(c.Request().Context(), opts.Checks)
+	health := func(c echo.Context) error {
+		status, body := checkHealth(c.Request().Context(), opts.Checks)
 		return c.JSON(status, body)
+	}
+	e.GET("/health", health)
+	e.GET("/ready", health)
+	e.GET("/health/live", func(c echo.Context) error {
+		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	})
 	e.GET("/version", func(c echo.Context) error {
 		return c.JSON(http.StatusOK, versionInfo())
@@ -2689,12 +2711,14 @@ func New(log zerolog.Logger, opts Options) *Server {
 			return nil
 		}
 	}, middleware.Recover())
-	e.GET("/healthz", func(c *echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
-	})
-	e.GET("/readyz", func(c *echo.Context) error {
-		status, body := ready(c.Request().Context(), opts.Checks)
+	health := func(c *echo.Context) error {
+		status, body := checkHealth(c.Request().Context(), opts.Checks)
 		return c.JSON(status, body)
+	}
+	e.GET("/health", health)
+	e.GET("/ready", health)
+	e.GET("/health/live", func(c *echo.Context) error {
+		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	})
 	e.GET("/version", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, versionInfo())
@@ -2762,12 +2786,14 @@ func New(log zerolog.Logger, opts Options) *Server {
 			Int("status", c.Response().StatusCode()).Dur("took", time.Since(start)).Msg("request")
 		return nil
 	}, recover.New())
-	app.Get("/healthz", func(c *fiber.Ctx) error {
-		return c.JSON(fiber.Map{"status": "ok"})
-	})
-	app.Get("/readyz", func(c *fiber.Ctx) error {
-		status, body := ready(c.UserContext(), opts.Checks)
+	health := func(c *fiber.Ctx) error {
+		status, body := checkHealth(c.UserContext(), opts.Checks)
 		return c.Status(status).JSON(body)
+	}
+	app.Get("/health", health)
+	app.Get("/ready", health)
+	app.Get("/health/live", func(c *fiber.Ctx) error {
+		return c.JSON(map[string]string{"status": "ok"})
 	})
 	app.Get("/version", func(c *fiber.Ctx) error {
 		return c.JSON(versionInfo())
@@ -2808,29 +2834,37 @@ func get(t *testing.T, checks map[string]Check, path, requestID string) *http.Re
 __DO__
 }
 
-func TestHealthz(t *testing.T) {
-	resp := get(t, nil, "/healthz", "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+func TestHealth(t *testing.T) {
+	up := map[string]Check{"database": func(context.Context) error { return nil }}
+	down := map[string]Check{
+		"database": func(context.Context) error { return nil },
+		"redis":    func(context.Context) error { return errors.New("down") },
+	}
+	for _, path := range []string{"/health", "/ready"} {
+		if resp := get(t, nil, path, ""); resp.StatusCode != http.StatusOK {
+			t.Errorf("%s with no checks: status = %d, want %d", path, resp.StatusCode, http.StatusOK)
+		}
+		if resp := get(t, up, path, ""); resp.StatusCode != http.StatusOK {
+			t.Errorf("%s with all checks passing: status = %d, want %d", path, resp.StatusCode, http.StatusOK)
+		}
+		if resp := get(t, down, path, ""); resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("%s with a check failing: status = %d, want %d", path, resp.StatusCode, http.StatusServiceUnavailable)
+		}
 	}
 }
 
-func TestReadyz(t *testing.T) {
-	up := map[string]Check{"database": func(context.Context) error { return nil }}
-	if resp := get(t, up, "/readyz", ""); resp.StatusCode != http.StatusOK {
-		t.Errorf("all checks passing: status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
+func TestLive(t *testing.T) {
 	down := map[string]Check{"database": func(context.Context) error { return errors.New("down") }}
-	if resp := get(t, down, "/readyz", ""); resp.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("a check failing: status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	if resp := get(t, down, "/health/live", ""); resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d even with a check failing", resp.StatusCode, http.StatusOK)
 	}
 }
 
 func TestRequestID(t *testing.T) {
-	if got := get(t, nil, "/healthz", "abc-123").Header.Get("X-Request-ID"); got != "abc-123" {
+	if got := get(t, nil, "/health", "abc-123").Header.Get("X-Request-ID"); got != "abc-123" {
 		t.Errorf("X-Request-ID = %q, want the one sent", got)
 	}
-	if got := get(t, nil, "/healthz", "").Header.Get("X-Request-ID"); got == "" {
+	if got := get(t, nil, "/health", "").Header.Get("X-Request-ID"); got == "" {
 		t.Error("X-Request-ID is empty, want a generated one")
 	}
 }
@@ -3332,7 +3366,7 @@ func (c *Client) Consume(ctx context.Context, group string, topics []string, han
 	}
 }
 
-// Ping reports whether a broker answers. /readyz uses it.
+// Ping reports whether a broker answers. /health and /ready use it.
 func (c *Client) Ping(ctx context.Context) error { return c.cl.Ping(ctx) }
 
 func (c *Client) Close() { c.cl.Close() }
