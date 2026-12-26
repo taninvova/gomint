@@ -8,8 +8,10 @@
 // (.air.toml), justfile, Dockerfile, env-based feature flags, golangci-lint
 // with a pre-commit hook, /healthz, /readyz and /version, request IDs and
 // RFC 9457 error bodies, and a docker-compose.yml for the local services. Prompted: web framework,
-// database (SQL or MongoDB), ORM / data layer, sqlc, the RabbitMQ
-// (CloudAMQP), Redis and OpenSearch clients, tests and testcontainers. Every prompt can be pre-answered by a flag,
+// database (SQL or MongoDB), ORM / data layer, sqlc, OpenAPI routes (huma),
+// a gRPC service (buf + ConnectRPC), the RabbitMQ (CloudAMQP), Redis,
+// OpenSearch and Kafka clients, scheduled jobs, OpenFeature flags,
+// OpenTelemetry, tests, testcontainers and a CI pipeline. Every prompt can be pre-answered by a flag,
 // and -y accepts the defaults for anything not given.
 package main
 
@@ -71,6 +73,12 @@ type project struct {
 	Tests              bool   // handler tests in internal/server
 	Testcontainers     bool   // integration test against the real database in Docker
 	CI                 string // github, gitlab or none
+	Kafka              bool   // franz-go client
+	Cron               bool   // scheduled jobs inside the app
+	Flags              bool   // OpenFeature, in place of the config Features struct
+	Otel               bool   // OpenTelemetry traces and metrics over OTLP
+	OpenAPI            bool   // typed routes and an OpenAPI document with huma
+	GRPC               bool   // buf + ConnectRPC on the main server
 	GoVersion          string // e.g. "1.25", used for the Docker image tag
 }
 
@@ -117,6 +125,12 @@ func main() {
 		fRabbit    = flag.String("rabbitmq", "", "include RabbitMQ / CloudAMQP client: yes|no")
 		fRedis     = flag.String("redis", "", "include Redis client: yes|no")
 		fSearch    = flag.String("opensearch", "", "include OpenSearch client: yes|no")
+		fOpenAPI   = flag.String("openapi", "", "add typed routes with an OpenAPI 3.1 document (huma): yes|no")
+		fGRPC      = flag.String("grpc", "", "add a gRPC service (buf + ConnectRPC): yes|no")
+		fKafka     = flag.String("kafka", "", "include Kafka client (franz-go): yes|no")
+		fCron      = flag.String("cron", "", "add scheduled jobs that run inside the app: yes|no")
+		fFlags     = flag.String("flags", "", "evaluate feature flags through OpenFeature: yes|no")
+		fOtel      = flag.String("otel", "", "add OpenTelemetry traces and metrics (OTLP): yes|no")
 		fMigrate   = flag.String("migrations", "", "add SQL migrations: yes|no (goose, or Atlas with -orm ent; SQL databases only)")
 		fTests     = flag.String("tests", "", "add handler tests: yes|no")
 		fTC        = flag.String("testcontainers", "", "add an integration test that runs the database in Docker: yes|no (with -tests yes and -db postgres, mysql or mongodb)")
@@ -199,9 +213,15 @@ func main() {
 	} else if yesNo("sqlc", *fSqlc, "", false, true) {
 		fatal("-sqlc yes needs a SQL database with -orm sql or -orm pgx")
 	}
+	p.OpenAPI = yesNo("openapi", *fOpenAPI, "Add typed routes with an OpenAPI document (huma)?", false, *fYes)
+	p.GRPC = yesNo("grpc", *fGRPC, "Add a gRPC service (buf + ConnectRPC)?", false, *fYes)
 	p.RabbitMQ = yesNo("rabbitmq", *fRabbit, "Include RabbitMQ client (CloudAMQP)?", true, *fYes)
 	p.Redis = yesNo("redis", *fRedis, "Include Redis client?", false, *fYes)
 	p.OpenSearch = yesNo("opensearch", *fSearch, "Include OpenSearch client?", false, *fYes)
+	p.Kafka = yesNo("kafka", *fKafka, "Include Kafka client (franz-go)?", false, *fYes)
+	p.Cron = yesNo("cron", *fCron, "Add scheduled jobs (cron)?", false, *fYes)
+	p.Flags = yesNo("flags", *fFlags, "Evaluate feature flags through OpenFeature?", false, *fYes)
+	p.Otel = yesNo("otel", *fOtel, "Add OpenTelemetry traces and metrics?", false, *fYes)
 	if p.sqlDB() {
 		label := "Add SQL migrations (goose)?"
 		if p.ORM == "ent" {
@@ -265,6 +285,24 @@ func main() {
 			}
 		}
 	}
+	// The server imports gen/, so it does not compile until buf has run. Use
+	// an installed buf, or build the pinned one with "go run".
+	grpcDone := !p.GRPC
+	if p.GRPC && !*fNoTidy {
+		cmd := []string{"go", "run", bufModule, "generate"}
+		if _, err := exec.LookPath("buf"); err == nil {
+			cmd = []string{"buf", "generate"}
+		} else {
+			fmt.Println("  buf is not installed: building " + bufModule + " once, which takes a minute or two...")
+		}
+		fmt.Println("  generating gen/ from proto/ with buf...")
+		if err := run(p.Dir, cmd[0], cmd[1:]...); err != nil {
+			fmt.Println("  ! buf generate failed - run 'just generate' once you are online")
+		} else {
+			grpcDone = true
+		}
+	}
+	generated = generated && grpcDone
 	if generated && !*fNoTidy {
 		fmt.Println("  go mod tidy (downloading dependencies)...")
 		if err := run(p.Dir, "go", "mod", "tidy"); err != nil {
@@ -280,10 +318,7 @@ func main() {
 	}
 
 	fmt.Printf("\nDone. %s is ready:\n\n  cd %s\n", p.Name, p.Dir)
-	if !generated {
-		fmt.Println("  just generate   # builds the ent client from ent/schema")
-	}
-	if !tidied {
+	if !tidied && generated {
 		fmt.Println("  go mod tidy")
 	}
 	tools := "air, golangci-lint, govulncheck"
@@ -293,7 +328,14 @@ func main() {
 	if p.Sqlc {
 		tools += ", sqlc"
 	}
+	if p.GRPC {
+		tools += ", buf"
+	}
 	fmt.Println("  just setup     # installs " + tools + ", turns on the pre-commit hook")
+	if !generated {
+		fmt.Println("  just generate  # builds the generated code the project imports (ent client, gen/)")
+		fmt.Println("  go mod tidy    # downloads the libraries the code imports")
+	}
 	if !sqlcDone {
 		fmt.Println("  just generate  # writes internal/store from db/queries with sqlc")
 	}
@@ -484,6 +526,14 @@ func (p project) files() map[string]string {
 	if p.DB != "none" {
 		f["internal/database/database.go"] = p.databaseGo()
 	}
+	if p.Otel {
+		f["internal/telemetry/telemetry.go"] = tplTelemetry
+		f["internal/server/otel.go"] = p.otelServer()
+		f["internal/server/server.go"] = p.otelize(f["internal/server/server.go"])
+		if p.DB != "none" {
+			f["internal/database/database.go"] = p.otelDB(f["internal/database/database.go"])
+		}
+	}
 	if p.RabbitMQ {
 		f["internal/queue/rabbitmq.go"] = tplQueue
 	}
@@ -492,6 +542,24 @@ func (p project) files() map[string]string {
 	}
 	if p.OpenSearch {
 		f["internal/search/opensearch.go"] = tplSearch
+	}
+	if p.Kafka {
+		f["internal/kafka/kafka.go"] = tplKafka
+	}
+	if p.Cron {
+		f["internal/jobs/jobs.go"] = tplJobs
+		if p.Redis {
+			f["internal/cache/lock.go"] = tplRedisLock
+		}
+		if p.DB == "postgres" {
+			f["internal/database/lock.go"] = p.pgLock()
+		}
+	}
+	if p.Flags {
+		f["internal/flags/flags.go"] = tplFlags
+		if p.Tests {
+			f["internal/flags/flags_test.go"] = tplFlagsTest
+		}
 	}
 	if c := p.compose(); c != "" {
 		f["docker-compose.yml"] = c
@@ -509,6 +577,7 @@ func (p project) files() map[string]string {
 			"    go mod download\n    go install github.com/pressly/goose/v3/cmd/goose@v3.30.2\n", 1)
 		f["justfile"] += strings.ReplaceAll(tplJustMigrate, "__GOOSE__", m.driver)
 	}
+	var gen []string // commands of the "just generate" recipe
 	if p.Sqlc {
 		q := sqlcQueries[p.DB]
 		schema := "migrations"
@@ -527,12 +596,40 @@ func (p project) files() map[string]string {
 		f["db/queries/users.sql"] = q.sql
 		f["justfile"] = strings.Replace(f["justfile"], "    go mod download\n",
 			"    go mod download\n    go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.32.0\n", 1)
-		f["justfile"] += tplJustSqlc
+		gen = append(gen, "sqlc generate")
 	}
 	if p.ORM == "ent" {
 		f["ent/generate.go"] = tplEntGenerate
 		f["ent/schema/user.go"] = tplEntSchema
-		f["justfile"] += tplJustGenerate
+		gen = append(gen, "go generate ./ent")
+	}
+	if p.OpenAPI {
+		f["internal/server/api.go"] = tplAPI
+		f["internal/server/server.go"] = p.withOpenAPI(f["internal/server/server.go"])
+		if p.Tests {
+			f["internal/server/api_test.go"] = tplAPITest
+		}
+	}
+	if p.GRPC {
+		pkg := strings.NewReplacer("__PKG__", p.protoPkg(), "__PROTOC_GEN_GO__", protocGenGo, "__PROTOC_GEN_CONNECT__", protocGenConnect)
+		f["buf.yaml"] = tplBufYAML
+		f["buf.gen.yaml"] = pkg.Replace(tplBufGenYAML)
+		f["proto/"+p.protoPkg()+"/v1/greet.proto"] = pkg.Replace(tplProto)
+		f["internal/rpc/greet.go"] = pkg.Replace(tplRPC)
+		f["internal/server/server.go"] = p.withGRPC(f["internal/server/server.go"])
+		if p.Framework != "fiber" {
+			f["internal/server/h2c.go"] = tplH2C
+		}
+		if p.Tests {
+			f["internal/rpc/greet_test.go"] = pkg.Replace(tplRPCTest)
+		}
+		f["justfile"] = strings.Replace(f["justfile"], "    go mod download\n",
+			"    go mod download\n    go install "+bufModule+"\n", 1)
+		gen = append(gen, "buf generate")
+		f["justfile"] += tplJustBuf
+	}
+	if len(gen) > 0 {
+		f["justfile"] += "\n# regenerate the code built from schemas, queries and .proto files\ngenerate:\n    " + strings.Join(gen, "\n    ") + "\n"
 	}
 	if p.Tests {
 		do, ok := serverTestDo[p.Framework]
@@ -557,7 +654,80 @@ func (p project) files() map[string]string {
 
 func (p project) mainGo() string {
 	imports := []string{"config", "logger", "server", "version"}
-	var dbBlock, mqBlock, cacheBlock, searchBlock string
+	var dbBlock, mqBlock, cacheBlock, searchBlock, kafkaBlock, cronBlock, cronStop, flagsBlock, lockerVar string
+	var dbLock, redisLock string
+	if p.Cron {
+		imports = append(imports, "jobs")
+		const warn = `log.Warn().Msg("scheduled jobs have no lock: with more than one replica, each one runs every job")`
+		lockerArg, lockerCheck := "locker", ""
+		switch {
+		case p.DB == "postgres": // always has the advisory lock
+			dbLock = "\tlocker = database.NewLocker(db)\n"
+		case p.Redis: // only when REDIS_URL is set
+			lockerCheck = "\tif locker == nil {\n\t\t" + warn + "\n\t}\n"
+		default:
+			lockerArg, lockerCheck = "nil", "\t"+warn+"\n"
+		}
+		if lockerArg == "locker" {
+			lockerVar = `
+	// The lock that keeps a scheduled job to one replica at a time.
+	var locker jobs.Locker
+`
+		}
+		if p.Redis {
+			redisLock = "\t\tlocker = cache.NewLocker(rdb)\n"
+		}
+		cronBlock = `
+	sched, err := jobs.New(log, ` + lockerArg + `)
+	if err != nil {
+		log.Fatal().Err(err).Msg("schedule jobs")
+	}
+` + lockerCheck + `	sched.Start()
+`
+		cronStop = "\tsched.Stop(shutdownCtx)\n"
+	}
+	if p.Kafka {
+		imports = append(imports, "kafka")
+		kafkaBlock = `
+	if len(cfg.KafkaBrokers) == 0 {
+		log.Warn().Msg("KAFKA_BROKERS not set - Kafka disabled")
+	} else {
+		kc, err := kafka.Connect(context.Background(), cfg.KafkaBrokers)
+		if err != nil {
+			log.Fatal().Err(err).Msg("connect kafka")
+		}
+		defer kc.Close()
+		checks["kafka"] = kc.Ping
+		log.Info().Msg("kafka connected")
+	}
+`
+	}
+	var otelBlock, otelStop string
+	if p.Otel {
+		imports = append(imports, "telemetry")
+		otelBlock = `
+	stopTelemetry, tracing, err := telemetry.Setup(context.Background(), "__APP__", version.Version)
+	if err != nil {
+		log.Fatal().Err(err).Msg("start telemetry")
+	}
+	if !tracing {
+		log.Warn().Msg("OTEL_EXPORTER_OTLP_ENDPOINT not set - telemetry disabled")
+	}
+`
+		otelStop = `	if err := stopTelemetry(shutdownCtx); err != nil {
+		log.Error().Err(err).Msg("flush telemetry")
+	}
+`
+	}
+	if p.Flags {
+		imports = append(imports, "flags")
+		flagsBlock = `
+	if err := flags.Init(); err != nil {
+		log.Fatal().Err(err).Msg("load feature flags")
+	}
+	defer flags.Shutdown()
+`
+	}
 	if p.DB != "none" {
 		imports = append(imports, "database")
 		dbBlock = `
@@ -567,7 +737,7 @@ func (p project) mainGo() string {
 	}
 	defer database.Close(db)
 	checks["database"] = func(ctx context.Context) error { return database.Ping(ctx, db) }
-	log.Info().Msg("database connected")
+` + dbLock + `	log.Info().Msg("database connected")
 `
 	}
 	if p.RabbitMQ {
@@ -598,7 +768,7 @@ func (p project) mainGo() string {
 		}
 		defer rdb.Close()
 		checks["redis"] = func(ctx context.Context) error { return rdb.Ping(ctx).Err() }
-		log.Info().Msg("redis connected")
+` + redisLock + `		log.Info().Msg("redis connected")
 	}
 `
 	}
@@ -649,7 +819,7 @@ func main() {
 
 	// What /readyz checks: one entry per dependency that connected.
 	checks := map[string]server.Check{}
-` + dbBlock + mqBlock + cacheBlock + searchBlock + `
+` + otelBlock + flagsBlock + lockerVar + dbBlock + mqBlock + cacheBlock + searchBlock + kafkaBlock + cronBlock + `
 	srv := server.New(log, server.Options{RequestTimeout: cfg.RequestTimeout, Checks: checks})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -671,7 +841,7 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error().Err(err).Msg("graceful shutdown failed")
 	}
-}
+` + cronStop + otelStop + `}
 `
 }
 
@@ -696,7 +866,11 @@ func (p project) envFile() string {
 	if p.atlas() {
 		s += "\n# The same database in the URL form the Atlas CLI takes (just migrate).\nATLAS_URL=" + atlasURLs[p.DB].url + "\n"
 	}
-	s += "\n# Feature flags: one bool per flag in internal/config (Features struct)\nFEATURE_EXAMPLE=false\n"
+	if p.Flags {
+		s += "\n# Feature flags, read by internal/flags: FEATURE_NEW_CHECKOUT=true is the flag \"new-checkout\".\nFEATURE_EXAMPLE=false\n"
+	} else {
+		s += "\n# Feature flags: one bool per flag in internal/config (Features struct)\nFEATURE_EXAMPLE=false\n"
+	}
 	if p.RabbitMQ {
 		s += "\n# Local broker from docker-compose.yml. For the hosted one, paste the URL from the\n# CloudAMQP console (amqps://user:pass@host/vhost). Empty disables RabbitMQ.\nCLOUDAMQP_URL=amqp://guest:guest@localhost:5672\n"
 	}
@@ -705,6 +879,12 @@ func (p project) envFile() string {
 	}
 	if p.OpenSearch {
 		s += "\n# Local OpenSearch from docker-compose.yml. A hosted cluster takes\n# https://user:pass@host:9200. Empty disables OpenSearch.\nOPENSEARCH_URL=http://localhost:9200\n"
+	}
+	if p.Otel {
+		s += "\n# OTLP/HTTP address of an OpenTelemetry collector, e.g. http://localhost:4318.\n# Empty disables telemetry.\nOTEL_EXPORTER_OTLP_ENDPOINT=\n"
+	}
+	if p.Kafka {
+		s += "\n# Local broker from docker-compose.yml. Several brokers are separated by commas.\n# Empty disables Kafka.\nKAFKA_BROKERS=localhost:9092\n"
 	}
 	return s
 }
@@ -940,6 +1120,21 @@ func (p project) readme() string {
 	if p.OpenSearch {
 		s += "- Search: OpenSearch (opensearch-project/opensearch-go)\n"
 	}
+	if p.Kafka {
+		s += "- Streaming: Kafka (twmb/franz-go)\n"
+	}
+	if p.OpenAPI {
+		s += "- API: typed routes and an OpenAPI 3.1 document with huma (/docs, /openapi.json)\n"
+	}
+	if p.GRPC {
+		s += "- RPC: ConnectRPC, generated with buf (proto/ -> gen/)\n"
+	}
+	if p.Cron {
+		s += "- Scheduled jobs: robfig/cron, inside the app (internal/jobs)\n"
+	}
+	if p.Otel {
+		s += "- Telemetry: OpenTelemetry traces and metrics over OTLP (internal/telemetry)\n"
+	}
 	if p.goose() {
 		s += "- Migrations: goose (migrations/)\n"
 	}
@@ -994,6 +1189,46 @@ func (p project) readme() string {
 			extra += readmeIntegration
 		}
 	}
+	if p.OpenAPI {
+		extra += readmeOpenAPI
+	}
+	if p.GRPC {
+		r := strings.ReplaceAll(readmeGRPC, "__PKG__", p.protoPkg())
+		if p.Framework == "fiber" {
+			r += readmeGRPCFiber
+		}
+		extra += r
+	}
+	if p.Kafka {
+		extra += readmeKafka
+	}
+	if p.Cron {
+		lock := "Nothing in this project can hold a lock, so with more than one replica every\nreplica runs every job. Run one replica, or add Redis or Postgres.\n"
+		switch {
+		case p.DB == "postgres" && p.Redis:
+			lock = "A job runs on one replica at a time. The lock is a Redis key when REDIS_URL\nis set, and a Postgres advisory lock otherwise.\n"
+		case p.DB == "postgres":
+			lock = "A job runs on one replica at a time, held by a Postgres advisory lock.\n"
+		case p.Redis:
+			lock = "A job runs on one replica at a time, held by a Redis key, when REDIS_URL is\nset. Without it every replica runs every job.\n"
+		}
+		extra += strings.Replace(readmeCron, "__LOCK__", lock, 1)
+	}
+	if p.Flags {
+		extra += readmeFlags
+	}
+	if p.Otel {
+		db := "Database queries are not traced with this data layer.\n"
+		switch {
+		case p.DB == "none":
+			db = ""
+		case p.ORM == "pgx" && p.DB == "postgres":
+			db = "Each database query is a span too (otelpgx).\n"
+		case p.sqlDB() && p.ORM != "gorm":
+			db = "Each database query is a span too (otelsql).\n"
+		}
+		extra += strings.Replace(readmeOtel, "__DB__", db, 1)
+	}
 	if ci := map[string]string{"github": readmeCIGithub, "gitlab": readmeCIGitlab}[p.CI]; ci != "" {
 		integration := ""
 		if p.Testcontainers {
@@ -1006,7 +1241,7 @@ func (p project) readme() string {
 - Errors: RFC 9457 problem JSON (internal/server)
 - Lint: golangci-lint (.golangci.yml), also run by the pre-commit hook
 - Vulnerability check: govulncheck (just vuln)
-- Feature flags: FEATURE_* variables (internal/config Features struct)
+- Feature flags: ` + map[bool]string{false: "FEATURE_* variables (internal/config Features struct)", true: "OpenFeature (internal/flags), fed from FEATURE_* variables"}[p.Flags] + `
 
 ## Run
 
@@ -1033,6 +1268,12 @@ func (p project) readme() string {
     internal/queue/     RabbitMQ client (if selected)
     internal/cache/     Redis client (if selected)
     internal/search/    OpenSearch client (if selected)
+    internal/kafka/     Kafka client (if selected)
+    internal/jobs/      scheduled jobs (if selected)
+    internal/flags/     feature flags through OpenFeature (if selected)
+    internal/telemetry/ OpenTelemetry setup (if selected)
+    internal/rpc/       gRPC service implementations (if selected)
+    proto/              .proto files (if selected); "just generate" rebuilds gen/
     ent/schema/         ent schemas (if selected); "just generate" rebuilds ent/
     db/queries/         SQL queries for sqlc (if selected); "just generate" rebuilds internal/store/
     migrations/         SQL migrations (if selected)
@@ -1174,7 +1415,21 @@ func (p project) configGo() string {
 	if p.OpenSearch {
 		fields += "\t// Empty disables OpenSearch.\n\tOpenSearchURL string §env:\"OPENSEARCH_URL\"§\n"
 	}
-	return strings.Replace(tplConfig, "__FIELDS__", fields, 1)
+	if p.Kafka {
+		fields += "\t// Comma-separated host:port list. Empty disables Kafka.\n\tKafkaBrokers []string §env:\"KAFKA_BROKERS\" envSeparator:\",\"§\n"
+	}
+	features := ""
+	if !p.Flags { // with -flags, internal/flags reads the FEATURE_* variables
+		fields += "\n\tFeatures Features §envPrefix:\"FEATURE_\"§\n"
+		features = `
+// Features are env-based feature flags. Add a bool field per flag and set
+// FEATURE_<NAME>=true in the environment; check it as cfg.Features.<Name>.
+type Features struct {
+	Example bool §env:"EXAMPLE" envDefault:"false"§
+}
+`
+	}
+	return strings.NewReplacer("__FIELDS__", fields, "__FEATURES__", features).Replace(tplConfig)
 }
 
 // compose returns docker-compose.yml for the local dependencies, or "" if
@@ -1202,6 +1457,9 @@ func (p project) compose() string {
 	if p.OpenSearch {
 		services += composeOpenSearch
 		volumes += "  osdata:\n"
+	}
+	if p.Kafka {
+		services += composeKafka
 	}
 	if services == "" {
 		return ""
@@ -1459,16 +1717,8 @@ type Config struct {
 	LogLevel string §env:"LOG_LEVEL" envDefault:"info"§
 	// RequestTimeout is the deadline set on every request's context.
 	RequestTimeout time.Duration §env:"REQUEST_TIMEOUT" envDefault:"30s"§
-__FIELDS__
-	Features Features §envPrefix:"FEATURE_"§
-}
-
-// Features are env-based feature flags. Add a bool field per flag and set
-// FEATURE_<NAME>=true in the environment; check it as cfg.Features.<Name>.
-type Features struct {
-	Example bool §env:"EXAMPLE" envDefault:"false"§
-}
-
+__FIELDS__}
+__FEATURES__
 // Load reads .env if present (real environment variables win), then parses
 // and validates the environment.
 func Load() (Config, error) {
@@ -1842,10 +2092,11 @@ DELETE FROM users WHERE id = ?;
 `},
 }
 
-const tplJustSqlc = `
-# regenerate internal/store after editing db/queries or the schema
-generate:
-    sqlc generate
+const tplJustBuf = `
+# check the .proto files for style and for changes that break clients
+proto-lint:
+    buf lint
+    buf breaking --against ".git#branch=main"
 `
 
 const tplEntGenerate = `
@@ -1878,12 +2129,6 @@ func (User) Fields() []ent.Field {
 		field.Time("created_at").Default(time.Now).Immutable(),
 	}
 }
-`
-
-const tplJustGenerate = `
-# regenerate the ent client after editing ent/schema
-generate:
-    go generate ./ent
 `
 
 const tplGitignore = `
@@ -3004,3 +3249,978 @@ runner has to allow docker-in-docker (privileged mode).
 update merge requests. It does nothing until Renovate runs against this
 GitLab instance.
 `
+
+// ---------- Kafka, scheduled jobs, feature flags ----------
+
+const tplKafka = `
+// Package kafka wraps franz-go (github.com/twmb/franz-go).
+package kafka
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type Client struct {
+	brokers []string
+	cl      *kgo.Client
+}
+
+// Connect opens the client used for producing and pings the cluster.
+func Connect(ctx context.Context, brokers []string) (*Client, error) {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.AllowAutoTopicCreation())
+	if err != nil {
+		return nil, fmt.Errorf("connect kafka: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := cl.Ping(ctx); err != nil {
+		cl.Close()
+		return nil, fmt.Errorf("ping kafka: %w", err)
+	}
+	return &Client{brokers: brokers, cl: cl}, nil
+}
+
+// Produce sends one record and waits for the broker to acknowledge it.
+func (c *Client) Produce(ctx context.Context, topic string, key, value []byte) error {
+	return c.cl.ProduceSync(ctx, &kgo.Record{Topic: topic, Key: key, Value: value}).FirstErr()
+}
+
+// Consume joins a consumer group and passes each record to handle until ctx
+// is cancelled or handle returns an error. Offsets are committed after every
+// batch, so a record can be delivered again after a crash or an error: keep
+// handlers idempotent. Run it in its own goroutine:
+//
+//	go func() {
+//		err := kc.Consume(ctx, "billing", []string{"orders"}, handleOrder)
+//		log.Error().Err(err).Msg("consumer stopped")
+//	}()
+func (c *Client) Consume(ctx context.Context, group string, topics []string, handle func(ctx context.Context, r *kgo.Record) error) error {
+	cl, err := kgo.NewClient(
+		kgo.SeedBrokers(c.brokers...),
+		kgo.ConsumerGroup(group),
+		kgo.ConsumeTopics(topics...),
+		kgo.DisableAutoCommit(),
+	)
+	if err != nil {
+		return fmt.Errorf("start consumer: %w", err)
+	}
+	defer cl.Close()
+	for {
+		fetches := cl.PollFetches(ctx)
+		if fetches.IsClientClosed() || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := fetches.Err0(); err != nil {
+			return fmt.Errorf("fetch: %w", err)
+		}
+		var herr error
+		fetches.EachRecord(func(r *kgo.Record) {
+			if herr == nil {
+				herr = handle(ctx, r)
+			}
+		})
+		if herr != nil {
+			return herr
+		}
+		if err := cl.CommitUncommittedOffsets(ctx); err != nil {
+			return fmt.Errorf("commit offsets: %w", err)
+		}
+	}
+}
+
+// Ping reports whether a broker answers. /readyz uses it.
+func (c *Client) Ping(ctx context.Context) error { return c.cl.Ping(ctx) }
+
+func (c *Client) Close() { c.cl.Close() }
+`
+
+// A single broker in KRaft mode (no ZooKeeper), with the image's default
+// settings: it advertises localhost:9092 and creates topics on first use.
+const composeKafka = `  kafka:
+    image: apache/kafka:4.4.0
+    ports: ["9092:9092"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+`
+
+const tplJobs = `
+// Package jobs runs scheduled jobs inside the app (github.com/robfig/cron/v3).
+package jobs
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/robfig/cron/v3"
+	"github.com/rs/zerolog"
+)
+
+// Locker lets one replica run a job while the others skip it. Without one,
+// every replica of the app runs every job.
+type Locker interface {
+	// TryLock returns ok=false when another holder has the lock. ttl is how
+	// long the lock may be held if release is never called.
+	TryLock(ctx context.Context, name string, ttl time.Duration) (release func(), ok bool, err error)
+}
+
+type Scheduler struct {
+	cron   *cron.Cron
+	log    zerolog.Logger
+	locker Locker
+}
+
+// New registers the jobs. locker may be nil.
+func New(log zerolog.Logger, locker Locker) (*Scheduler, error) {
+	s := &Scheduler{cron: cron.New(), log: log, locker: locker}
+
+	// Register jobs here. The schedule is a cron expression ("0 3 * * *") or
+	// an interval ("@every 1m"); the duration is the job's deadline.
+	if err := s.add("example", "@every 1m", 30*time.Second, exampleJob); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// exampleJob is a placeholder - replace it with your own.
+func exampleJob(ctx context.Context) error {
+	zerolog.Ctx(ctx).Debug().Msg("example job ran")
+	return nil
+}
+
+func (s *Scheduler) add(name, schedule string, timeout time.Duration, job func(ctx context.Context) error) error {
+	if _, err := s.cron.AddFunc(schedule, func() { s.run(name, timeout, job) }); err != nil {
+		return fmt.Errorf("schedule job %s: %w", name, err)
+	}
+	return nil
+}
+
+// run executes one job with a deadline, a logger that names it
+// (zerolog.Ctx(ctx)), panic recovery and, when there is a locker, a lock.
+func (s *Scheduler) run(name string, timeout time.Duration, job func(ctx context.Context) error) {
+	log := s.log.With().Str("job", name).Logger()
+	ctx, cancel := context.WithTimeout(log.WithContext(context.Background()), timeout)
+	defer cancel()
+	defer func() {
+		if v := recover(); v != nil {
+			log.Error().Interface("panic", v).Msg("job panicked")
+		}
+	}()
+	if s.locker != nil {
+		release, ok, err := s.locker.TryLock(ctx, "job:"+name, timeout)
+		if err != nil {
+			log.Error().Err(err).Msg("job lock failed")
+			return
+		}
+		if !ok {
+			log.Debug().Msg("job skipped: another replica is running it")
+			return
+		}
+		defer release()
+	}
+	start := time.Now()
+	if err := job(ctx); err != nil {
+		log.Error().Err(err).Dur("took", time.Since(start)).Msg("job failed")
+		return
+	}
+	log.Info().Dur("took", time.Since(start)).Msg("job done")
+}
+
+func (s *Scheduler) Start() { s.cron.Start() }
+
+// Stop stops scheduling and waits for running jobs until ctx is done.
+func (s *Scheduler) Stop(ctx context.Context) {
+	select {
+	case <-s.cron.Stop().Done():
+	case <-ctx.Done():
+	}
+}
+`
+
+const tplRedisLock = `
+package cache
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// Locker is a lock shared by every replica of the app, held as a Redis key
+// that expires by itself. The scheduled jobs use it.
+type Locker struct{ rdb *redis.Client }
+
+func NewLocker(rdb *redis.Client) *Locker { return &Locker{rdb: rdb} }
+
+// unlock deletes the key only if this holder still owns it.
+var unlock = redis.NewScript(§
+if redis.call("get", KEYS[1]) == ARGV[1] then
+	return redis.call("del", KEYS[1])
+end
+return 0§)
+
+// TryLock takes the lock if it is free. The key expires after ttl, so a
+// holder that crashes does not block the others for longer than that.
+func (l *Locker) TryLock(ctx context.Context, name string, ttl time.Duration) (func(), bool, error) {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	key, token := "lock:"+name, hex.EncodeToString(b)
+	_, err := l.rdb.SetArgs(ctx, key, token, redis.SetArgs{Mode: "NX", TTL: ttl}).Result()
+	if err == redis.Nil {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = unlock.Run(ctx, l.rdb, []string{key}, token).Err()
+	}, true, nil
+}
+`
+
+// pgLock builds internal/database/lock.go for a Postgres project with
+// scheduled jobs: an advisory lock, which needs no table and is released by
+// the database if the holder's connection dies.
+func (p project) pgLock() string {
+	if p.ORM == "pgx" {
+		return `
+package database
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Locker is a lock shared by every replica of the app, held as a Postgres
+// advisory lock. The scheduled jobs use it.
+type Locker struct{ pool *pgxpool.Pool }
+
+func NewLocker(pool *pgxpool.Pool) *Locker { return &Locker{pool: pool} }
+
+// TryLock takes the lock if it is free. It holds one connection until
+// release is called; the database drops the lock if that connection dies.
+func (l *Locker) TryLock(ctx context.Context, name string, _ time.Duration) (func(), bool, error) {
+	c, err := l.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var ok bool
+	if err := c.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext($1))", name).Scan(&ok); err != nil || !ok {
+		c.Release()
+		return nil, false, err
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = c.Exec(ctx, "SELECT pg_advisory_unlock(hashtext($1))", name)
+		c.Release()
+	}, true, nil
+}
+`
+	}
+	// How each data layer reaches the *sql.DB underneath it.
+	h := map[string]struct{ imp, typ, get string }{
+		"sql":  {"", "*sql.DB", "return &Locker{db: db}"},
+		"sqlx": {`"github.com/jmoiron/sqlx"`, "*sqlx.DB", "return &Locker{db: db.DB}"},
+		"bun":  {`"github.com/uptrace/bun"`, "*bun.DB", "return &Locker{db: db.DB}"},
+		"gorm": {`"gorm.io/gorm"`, "*gorm.DB", "sqlDB, _ := db.DB()\n\treturn &Locker{db: sqlDB}"},
+		"ent":  {`"__MODULE__/ent"`, "*ent.Client", "return &Locker{db: conn}"},
+	}[p.ORM]
+	arg := "db"
+	if p.ORM == "ent" {
+		arg = "_"
+	}
+	imp := ""
+	if h.imp != "" {
+		imp = "\n\t" + h.imp + "\n"
+	}
+	return `
+package database
+
+import (
+	"context"
+	"database/sql"
+	"time"
+` + imp + `)
+
+// Locker is a lock shared by every replica of the app, held as a Postgres
+// advisory lock. The scheduled jobs use it.
+type Locker struct{ db *sql.DB }
+
+func NewLocker(` + arg + ` ` + h.typ + `) *Locker {
+	` + h.get + `
+}
+
+// TryLock takes the lock if it is free. It holds one connection until
+// release is called; the database drops the lock if that connection dies.
+func (l *Locker) TryLock(ctx context.Context, name string, _ time.Duration) (func(), bool, error) {
+	c, err := l.db.Conn(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var ok bool
+	if err := c.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtext($1))", name).Scan(&ok); err != nil || !ok {
+		_ = c.Close()
+		return nil, false, err
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = c.ExecContext(ctx, "SELECT pg_advisory_unlock(hashtext($1))", name)
+		_ = c.Close()
+	}, true, nil
+}
+`
+}
+
+const tplFlags = `
+// Package flags evaluates feature flags through OpenFeature
+// (github.com/open-feature/go-sdk), a vendor-neutral API. Call sites use
+// flags.Enabled and never change; Init decides where the values come from.
+package flags
+
+import (
+	"context"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/open-feature/go-sdk/openfeature"
+	"github.com/open-feature/go-sdk/openfeature/memprovider"
+)
+
+var client = openfeature.NewDefaultClient()
+
+// Init registers the provider. Out of the box flags come from FEATURE_*
+// environment variables, read once at startup: FEATURE_NEW_CHECKOUT=true
+// turns on the flag "new-checkout". To use a flag service, replace the
+// provider here with its OpenFeature provider (Unleash, LaunchDarkly, flagd).
+func Init() error {
+	return openfeature.SetProviderAndWait(memprovider.NewInMemoryProvider(fromEnv(os.Environ())))
+}
+
+// Enabled reports whether a boolean flag is on. An unknown flag is off.
+//
+//	if flags.Enabled(ctx, "new-checkout") { ... }
+func Enabled(ctx context.Context, name string) bool {
+	return client.Boolean(ctx, name, false, openfeature.EvaluationContext{})
+}
+
+// Shutdown releases the provider.
+func Shutdown() { openfeature.Shutdown() }
+
+// fromEnv turns FEATURE_SOME_NAME=true into the flag "some-name".
+func fromEnv(environ []string) map[string]memprovider.InMemoryFlag {
+	out := map[string]memprovider.InMemoryFlag{}
+	for _, kv := range environ {
+		name, value, _ := strings.Cut(kv, "=")
+		rest, ok := strings.CutPrefix(name, "FEATURE_")
+		if !ok || rest == "" {
+			continue
+		}
+		key := strings.ToLower(strings.ReplaceAll(rest, "_", "-"))
+		variant := "off"
+		if on, _ := strconv.ParseBool(value); on {
+			variant = "on"
+		}
+		out[key] = memprovider.InMemoryFlag{
+			Key:            key,
+			State:          memprovider.Enabled,
+			DefaultVariant: variant,
+			Variants:       map[string]any{"on": true, "off": false},
+		}
+	}
+	return out
+}
+`
+
+const tplFlagsTest = `
+package flags
+
+import (
+	"context"
+	"testing"
+)
+
+func TestFromEnv(t *testing.T) {
+	got := fromEnv([]string{"FEATURE_NEW_CHECKOUT=true", "FEATURE_OLD=false", "PORT=8080"})
+	if len(got) != 2 {
+		t.Fatalf("got %d flags, want 2", len(got))
+	}
+	if got["new-checkout"].DefaultVariant != "on" || got["old"].DefaultVariant != "off" {
+		t.Errorf("unexpected variants: %+v", got)
+	}
+}
+
+func TestEnabled(t *testing.T) {
+	t.Setenv("FEATURE_NEW_CHECKOUT", "true")
+	if err := Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer Shutdown()
+	if !Enabled(context.Background(), "new-checkout") {
+		t.Error("new-checkout is off, want on")
+	}
+	if Enabled(context.Background(), "missing") {
+		t.Error("an unknown flag is on, want off")
+	}
+}
+`
+
+// ---------- OpenTelemetry ----------
+
+const tplTelemetry = `
+// Package telemetry sends traces and metrics to an OpenTelemetry collector
+// over OTLP/HTTP.
+package telemetry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+)
+
+// Setup starts exporting when OTEL_EXPORTER_OTLP_ENDPOINT is set (for
+// example http://localhost:4318) and reports whether it did. The exporters
+// read that variable and the other standard OTEL_* ones themselves;
+// OTEL_SERVICE_NAME overrides service. Call the returned function at
+// shutdown to send what is still buffered.
+func Setup(ctx context.Context, service, version string) (shutdown func(context.Context) error, enabled bool, err error) {
+	// Incoming trace headers are honoured, and passed on, either way.
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" {
+		return func(context.Context) error { return nil }, false, nil
+	}
+
+	res, err := resource.New(ctx,
+		resource.WithAttributes(attribute.String("service.name", service), attribute.String("service.version", version)),
+		resource.WithFromEnv(),
+	)
+	if err != nil {
+		return nil, false, fmt.Errorf("telemetry resource: %w", err)
+	}
+	traces, err := otlptracehttp.New(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("trace exporter: %w", err)
+	}
+	metrics, err := otlpmetrichttp.New(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("metric exporter: %w", err)
+	}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(traces), sdktrace.WithResource(res))
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metrics)), sdkmetric.WithResource(res))
+	otel.SetTracerProvider(tp)
+	otel.SetMeterProvider(mp)
+
+	return func(ctx context.Context) error {
+		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx))
+	}, true, nil
+}
+`
+
+// otelServer builds internal/server/otel.go. fiber has its own tracing
+// middleware, so it does not get the net/http wrapper.
+func (p project) otelServer() string {
+	imports, traced := `	"context"
+
+	"github.com/rs/zerolog"
+	"go.opentelemetry.io/otel/trace"
+`, ""
+	if p.Framework != "fiber" {
+		imports = `	"context"
+	"net/http"
+
+	"github.com/rs/zerolog"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/trace"
+`
+		traced = `
+// traced starts a span for every request and records the HTTP server
+// metrics. The span is named after the method only: paths would make one
+// name per ID.
+func traced(h http.Handler) http.Handler {
+	return otelhttp.NewHandler(h, "", otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+		return r.Method
+	}))
+}
+`
+	}
+	return `
+package server
+
+import (
+` + imports + `)
+` + traced + `
+// requestLogger returns the logger for one request. It carries the request
+// ID and, when the request is being traced, the trace ID.
+func requestLogger(ctx context.Context, log zerolog.Logger, id string) zerolog.Logger {
+	c := log.With().Str("request_id", id)
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		c = c.Str("trace_id", sc.TraceID().String())
+	}
+	return c.Logger()
+}
+`
+}
+
+// otelize adds tracing to a server template: the handler wrapper, and the
+// request logger that knows the trace ID.
+func (p project) otelize(server string) string {
+	const plain = `l := log.With().Str("request_id", id).Logger()`
+	ctx := map[string]string{"gin": "c.Request.Context()", "echo": "c.Request().Context()",
+		"echo5": "c.Request().Context()", "fiber": "c.UserContext()"}[p.Framework]
+	if ctx == "" {
+		ctx = "r.Context()"
+	}
+	server = mustReplace(server, plain, "l := requestLogger("+ctx+", log, id)")
+	switch p.Framework {
+	case "nethttp":
+		return mustReplace(server, "Handler: middleware(log, opts.RequestTimeout, mux),", "Handler: traced(middleware(log, opts.RequestTimeout, mux)),")
+	case "chi", "gin":
+		return mustReplace(server, "Handler: r,", "Handler: traced(r),")
+	case "echo5":
+		return mustReplace(server, "Handler: e,", "Handler: traced(e),")
+	case "echo":
+		return mustReplace(server, "\te.HidePort = true\n", "\te.HidePort = true\n\te.Use(echo.WrapMiddleware(traced))\n")
+	default: // fiber
+		server = mustReplace(server, "\t\"github.com/gofiber/fiber/v2\"\n", "\t\"github.com/gofiber/contrib/otelfiber/v2\"\n\t\"github.com/gofiber/fiber/v2\"\n")
+		return mustReplace(server, "\t// Every request gets an ID (X-Request-ID)", "\tapp.Use(otelfiber.Middleware())\n\t// Every request gets an ID (X-Request-ID)")
+	}
+}
+
+// otelDB adds query tracing to internal/database where the data layer has a
+// maintained instrumentation: otelsql under database/sql, otelpgx under pgx.
+func (p project) otelDB(db string) string {
+	const otelsql = "\t\"github.com/XSAM/otelsql\"\n"
+	switch {
+	case p.DB == "mongodb" || p.ORM == "gorm":
+		return db
+	case p.ORM == "pgx":
+		db = mustReplace(db, "\t\"github.com/jackc/pgx/v5/pgxpool\"\n", "\t\"github.com/exaring/otelpgx\"\n\t\"github.com/jackc/pgx/v5/pgxpool\"\n")
+		return mustReplace(db, "\tcfg.MaxConns = 10\n", "\tcfg.MaxConns = 10\n\tcfg.ConnConfig.Tracer = otelpgx.NewTracer() // a span per query\n")
+	case p.ORM == "sqlx":
+		db = mustReplace(db, "\t\"github.com/jmoiron/sqlx\"\n", otelsql+"\t\"github.com/jmoiron/sqlx\"\n")
+		i := strings.Index(db, "\tdb, err := sqlx.Connect(")
+		j := strings.Index(db[i:], "\n")
+		args := strings.TrimSuffix(strings.TrimPrefix(db[i:i+j], "\tdb, err := sqlx.Connect("), ")")
+		driver, _, _ := strings.Cut(args, ",")
+		return db[:i] + "\t// otelsql records a span per query.\n\tsdb, err := otelsql.Open(" + args + ")\n" +
+			"\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"open database: %w\", err)\n\t}\n" +
+			"\tdb := sqlx.NewDb(sdb, " + driver + ")\n\terr = db.Ping()" + db[i+j:]
+	}
+	// sql, bun and ent open the connection with sql.Open.
+	db = mustReplace(db, "\tdb, err := sql.Open(", "\t// otelsql records a span per query.\n\tdb, err := otelsql.Open(")
+	if p.ORM == "bun" { // nothing else in the file uses database/sql
+		db = mustReplace(db, "\t\"database/sql\"\n", "")
+		return mustReplace(db, "\t\"github.com/uptrace/bun\"\n", otelsql+"\t\"github.com/uptrace/bun\"\n")
+	}
+	return mustReplace(db, "\t\"time\"\n\n", "\t\"time\"\n\n"+otelsql)
+}
+
+// mustReplace replaces the one occurrence of old, and stops the tool if the
+// template no longer contains it exactly once.
+func mustReplace(s, old, new string) string {
+	if strings.Count(s, old) != 1 {
+		fatal("internal error: template text %q found %d times, want 1", old, strings.Count(s, old))
+	}
+	return strings.Replace(s, old, new, 1)
+}
+
+// ---------- OpenAPI (huma) ----------
+
+const tplAPI = `
+package server
+
+import (
+	"context"
+
+	"github.com/danielgtaylor/huma/v2"
+
+	"__MODULE__/internal/version"
+)
+
+// apiConfig describes the API in the generated OpenAPI document, which is
+// served at /openapi.json and /openapi.yaml, with the docs page at /docs.
+func apiConfig() huma.Config {
+	return huma.DefaultConfig("__APP__", version.Version)
+}
+
+// registerAPI adds the typed routes. The request and response structs are
+// the source of the OpenAPI document and of request validation, so there is
+// no spec file to keep in step with the code.
+func registerAPI(api huma.API) {
+	huma.Register(api, huma.Operation{
+		OperationID: "get-greeting",
+		Method:      "GET",
+		Path:        "/greeting/{name}",
+		Summary:     "Greet someone",
+		Tags:        []string{"example"},
+	}, getGreeting)
+}
+
+type greetingInput struct {
+	Name string §path:"name" maxLength:"30" example:"world" doc:"Who to greet"§
+}
+
+type greetingOutput struct {
+	Body struct {
+		Message string §json:"message" example:"Hello, world!" doc:"The greeting"§
+	}
+}
+
+// getGreeting is an example - replace it with your own. Return
+// huma.Error404NotFound("...") and friends for errors; they are sent as
+// RFC 9457 problem JSON, like every other error.
+func getGreeting(_ context.Context, in *greetingInput) (*greetingOutput, error) {
+	out := &greetingOutput{}
+	out.Body.Message = "Hello, " + in.Name + "!"
+	return out, nil
+}
+`
+
+const tplAPITest = `
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+)
+
+func TestGreeting(t *testing.T) {
+	resp := get(t, nil, "/greeting/world", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	var body struct {
+		Message string §json:"message"§
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Message != "Hello, world!" {
+		t.Errorf("message = %q", body.Message)
+	}
+}
+
+func TestGreetingValidation(t *testing.T) {
+	resp := get(t, nil, "/greeting/a-name-that-is-longer-than-thirty-characters", "")
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnprocessableEntity)
+	}
+}
+
+func TestOpenAPIDocument(t *testing.T) {
+	if resp := get(t, nil, "/openapi.json", ""); resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
+`
+
+// humaAdapters holds, per framework, huma's adapter package and how the
+// server template creates the API on its router.
+var humaAdapters = map[string]struct{ pkg, new string }{
+	"nethttp": {"humago", "humago.New(mux, apiConfig())"},
+	"chi":     {"humachi", "humachi.New(r, apiConfig())"},
+	"gin":     {"humagin", "humagin.New(r, apiConfig())"},
+	"echo":    {"humaecho", "humaecho.NewV4(e, apiConfig())"},
+	"echo5":   {"humaecho", "humaecho.New(e, apiConfig())"},
+	"fiber":   {"humafiber", "humafiber.NewV2(app, apiConfig())"},
+}
+
+// withOpenAPI registers the typed routes in a server template.
+func (p project) withOpenAPI(server string) string {
+	a := humaAdapters[p.Framework]
+	server = mustReplace(server, "\t\"github.com/rs/zerolog\"\n)", "\t\"github.com/danielgtaylor/huma/v2/adapters/"+a.pkg+"\"\n\t\"github.com/rs/zerolog\"\n)")
+	return mustReplace(server, "\treturn &Server{", "\tregisterAPI("+a.new+")\n\treturn &Server{")
+}
+
+// ---------- gRPC (buf + ConnectRPC) ----------
+
+// Versions of the tools that generate the gRPC code. buf.gen.yaml runs the
+// two plugins with "go run", so only buf itself has to be installed.
+const (
+	bufVersion       = "v1.76.0"
+	protocGenGo      = "google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12"
+	protocGenConnect = "connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.21.1"
+	bufModule        = "github.com/bufbuild/buf/cmd/buf@" + bufVersion
+)
+
+// protoPkg is the project name as a proto package: lower-case letters and
+// digits only, starting with a letter.
+func (p project) protoPkg() string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(p.Name) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if s == "" || (s[0] >= '0' && s[0] <= '9') {
+		s = "app" + s
+	}
+	return s
+}
+
+const tplBufYAML = `
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE
+`
+
+// Managed mode sets each file's go_package, so the .proto files stay free of
+// Go-specific options.
+const tplBufGenYAML = `
+version: v2
+clean: true
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: __MODULE__/gen
+plugins:
+  - local: ["go", "run", "__PROTOC_GEN_GO__"]
+    out: gen
+    opt: paths=source_relative
+  - local: ["go", "run", "__PROTOC_GEN_CONNECT__"]
+    out: gen
+    opt: paths=source_relative
+`
+
+const tplProto = `
+syntax = "proto3";
+
+package __PKG__.v1;
+
+// GreetService is an example - replace it with your own.
+service GreetService {
+  // Greet returns a greeting for the given name.
+  rpc Greet(GreetRequest) returns (GreetResponse) {}
+}
+
+message GreetRequest {
+  string name = 1;
+}
+
+message GreetResponse {
+  string greeting = 1;
+}
+`
+
+const tplRPC = `
+// Package rpc implements the services defined in proto/. The request and
+// response types and the handler constructors in gen/ are generated from the
+// .proto files: run "just generate" after changing them.
+package rpc
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"connectrpc.com/connect"
+
+	__PKG__v1 "__MODULE__/gen/__PKG__/v1"
+	"__MODULE__/gen/__PKG__/v1/__PKG__v1connect"
+)
+
+// Handler returns the path prefix and handler of the service, for the HTTP
+// server to mount. One handler answers the Connect, gRPC and gRPC-Web
+// protocols.
+func Handler() (string, http.Handler) {
+	return __PKG__v1connect.NewGreetServiceHandler(GreetServer{})
+}
+
+// GreetServer implements GreetService.
+type GreetServer struct{}
+
+func (GreetServer) Greet(_ context.Context, req *connect.Request[__PKG__v1.GreetRequest]) (*connect.Response[__PKG__v1.GreetResponse], error) {
+	name := req.Msg.GetName()
+	if name == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("name is required"))
+	}
+	return connect.NewResponse(&__PKG__v1.GreetResponse{Greeting: "Hello, " + name + "!"}), nil
+}
+`
+
+const tplRPCTest = `
+package rpc
+
+import (
+	"context"
+	"testing"
+
+	"connectrpc.com/connect"
+
+	__PKG__v1 "__MODULE__/gen/__PKG__/v1"
+)
+
+func TestGreet(t *testing.T) {
+	resp, err := GreetServer{}.Greet(context.Background(), connect.NewRequest(&__PKG__v1.GreetRequest{Name: "world"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Msg.GetGreeting(); got != "Hello, world!" {
+		t.Errorf("greeting = %q", got)
+	}
+	if _, err := (GreetServer{}).Greet(context.Background(), connect.NewRequest(&__PKG__v1.GreetRequest{})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("empty name: code = %v, want invalid_argument", connect.CodeOf(err))
+	}
+}
+`
+
+// The gRPC protocol needs HTTP/2. Without TLS that is "h2c", which
+// net/http serves when asked to.
+const tplH2C = `
+package server
+
+import "net/http"
+
+// h2c lets the server speak HTTP/2 without TLS, next to HTTP/1.1. gRPC
+// clients need it; Connect and gRPC-Web clients work over either.
+func h2c() *http.Protocols {
+	var p http.Protocols
+	p.SetHTTP1(true)
+	p.SetUnencryptedHTTP2(true)
+	return &p
+}
+`
+
+// withGRPC mounts the Connect handler in a server template.
+func (p project) withGRPC(server string) string {
+	mount := map[string]string{
+		"nethttp": "mux.Handle(path, handler)",
+		"chi":     "r.Handle(path+\"*\", handler)",
+		"gin":     "r.Any(path+\"*any\", gin.WrapH(handler))",
+		"echo":    "e.Any(path+\"*\", echo.WrapHandler(handler))",
+		"echo5":   "e.Any(path+\"*\", echo.WrapHandler(handler))",
+		"fiber":   "app.All(path+\"*\", adaptor.HTTPHandler(handler))",
+	}[p.Framework]
+	server = mustReplace(server, "\t\"github.com/rs/zerolog\"\n)", "\t\"github.com/rs/zerolog\"\n\n\t\"__MODULE__/internal/rpc\"\n)")
+	server = mustReplace(server, "\treturn &Server{", "\t// The services from proto/, on the same port as the other routes.\n\tpath, handler := rpc.Handler()\n\t"+mount+"\n\treturn &Server{")
+	switch p.Framework {
+	case "fiber": // fasthttp has no HTTP/2: Connect and gRPC-Web clients only
+		return mustReplace(server, "\t\"github.com/gofiber/fiber/v2\"\n", "\t\"github.com/gofiber/fiber/v2\"\n\t\"github.com/gofiber/fiber/v2/middleware/adaptor\"\n")
+	case "echo":
+		return mustReplace(server, "\te.HidePort = true\n", "\te.HidePort = true\n\te.Server.Protocols = h2c()\n")
+	}
+	return mustReplace(server, "ReadHeaderTimeout: 10 * time.Second}", "ReadHeaderTimeout: 10 * time.Second, Protocols: h2c()}")
+}
+
+// ---------- README sections for the optional parts ----------
+// They use § for backticks.
+
+const readmeOpenAPI = `
+## API (OpenAPI)
+
+Typed routes are registered in internal/server/api.go with
+[huma](https://huma.rocks). The request and response structs drive
+validation and the OpenAPI 3.1 document, so there is no spec file to edit.
+
+    GET /docs           interactive documentation
+    GET /openapi.json   the document (also /openapi.yaml)
+
+To add a route, write its input and output structs and a handler, and register
+it in §registerAPI§ the way §get-greeting§ is. A handler returns
+§huma.Error404NotFound("...")§ and its siblings for errors.
+`
+
+const readmeGRPC = `
+## gRPC
+
+The service is defined in proto/__PKG__/v1/greet.proto and implemented in
+internal/rpc/. [buf](https://buf.build) generates the Go code into gen/, and
+[ConnectRPC](https://connectrpc.com) serves it on the same port as the other
+routes, to Connect, gRPC and gRPC-Web clients alike.
+
+    # edit a .proto file, then:
+    just generate
+    just proto-lint    # style, and changes that would break existing clients
+
+    curl -H 'Content-Type: application/json' -d '{"name":"world"}' \
+      http://localhost:8080/__PKG__.v1.GreetService/Greet
+
+    buf curl --protocol grpc --http2-prior-knowledge --schema proto \
+      -d '{"name":"world"}' http://localhost:8080/__PKG__.v1.GreetService/Greet
+
+gen/ is generated: do not edit it by hand, and do commit it. buf.gen.yaml
+pins the two code generators and runs them with "go run", so buf is the only
+tool to install ("just setup" does).
+`
+
+const readmeGRPCFiber = `
+Fiber has no HTTP/2, so this server answers Connect and gRPC-Web clients but
+not plain gRPC ones.
+`
+
+const readmeKafka = `
+## Kafka
+
+internal/kafka wraps [franz-go](https://github.com/twmb/franz-go).
+§kc.Produce(ctx, topic, key, value)§ waits for the broker to acknowledge the
+record. §kc.Consume(ctx, group, topics, handle)§ blocks, so run it in its own
+goroutine; a record can arrive twice after a crash or a handler error, so keep
+handlers idempotent. "just up" starts one local broker on localhost:9092.
+`
+
+const readmeCron = `
+## Scheduled jobs
+
+Jobs are registered in internal/jobs/jobs.go and run inside the app, on a
+cron expression ("0 3 * * *") or an interval ("@every 1m"). Each run gets a
+deadline, a logger that names the job, and panic recovery.
+
+__LOCK__`
+
+const readmeFlags = `
+## Feature flags
+
+§flags.Enabled(ctx, "new-checkout")§ evaluates a flag through
+[OpenFeature](https://openfeature.dev). Out of the box the values come from
+FEATURE_* variables, read at startup: FEATURE_NEW_CHECKOUT=true turns on
+"new-checkout". To use a flag service, swap the provider in
+internal/flags/flags.go for its OpenFeature provider; call sites stay as they
+are.
+`
+
+const readmeOtel = `
+## Telemetry
+
+With OTEL_EXPORTER_OTLP_ENDPOINT set (for example http://localhost:4318), the
+app sends traces and metrics to an OpenTelemetry collector over OTLP/HTTP.
+Empty disables it. The other standard OTEL_* variables apply, such as
+OTEL_SERVICE_NAME.
+
+Every request is a span, continues the caller's trace when it sends a
+§traceparent§ header, and logs its §trace_id§ next to the request ID.
+__DB__`

@@ -86,7 +86,7 @@ generated are not touched.
 | Go | building and running | yes |
 | [just](https://github.com/casey/just) | the task runner (`just dev`, `just migrate`, ...) | yes, or run the commands in the `justfile` by hand |
 | Docker with Compose | `just up` (local database and other services), `just docker-build` | only for those recipes |
-| air, golangci-lint, govulncheck, goose, sqlc | live reload, lint, vulnerability check, migrations, query code | installed for you by `just setup` |
+| air, golangci-lint, govulncheck, goose, sqlc, buf | live reload, lint, vulnerability check, migrations, query code, gRPC code | installed for you by `just setup` |
 | [Atlas CLI](https://atlasgo.io/docs) | migrations in an ent project | only with `-orm ent` and migrations; install it yourself (`brew install ariga/tap/atlas`) |
 
 ## Quick start
@@ -145,15 +145,21 @@ with that name already exists. Flags can go before or after the name.
 | `-db` | `postgres`, `mysql`, `sqlite`, `mongodb`, `none` | `postgres` | |
 | `-orm` | `sql`, `pgx`, `sqlx`, `gorm`, `bun`, `ent` | `sql` | SQL databases only; ignored with `-db mongodb` or `-db none`. `pgx` needs `-db postgres` |
 | `-sqlc` | `yes`, `no` | `no` | only with `-orm sql` or `-orm pgx` |
+| `-openapi` | `yes`, `no` | `no` | typed routes and an OpenAPI 3.1 document, with huma |
+| `-grpc` | `yes`, `no` | `no` | a gRPC service, with buf and ConnectRPC |
 | `-rabbitmq` | `yes`, `no` | `yes` | |
 | `-redis` | `yes`, `no` | `no` | |
 | `-opensearch` | `yes`, `no` | `no` | |
+| `-kafka` | `yes`, `no` | `no` | franz-go client |
+| `-cron` | `yes`, `no` | `no` | scheduled jobs that run inside the app |
+| `-flags` | `yes`, `no` | `no` | feature flags through OpenFeature |
+| `-otel` | `yes`, `no` | `no` | OpenTelemetry traces and metrics over OTLP |
 | `-migrations` | `yes`, `no` | `yes` | SQL databases only; goose, or Atlas with `-orm ent` |
 | `-tests` | `yes`, `no` | `yes` | handler tests in `internal/server` |
 | `-testcontainers` | `yes`, `no` | `no` | only with `-tests yes` and `-db postgres`, `mysql` or `mongodb` |
 | `-ci` | `none`, `github`, `gitlab` | `none` | pipeline and update-bot files for that system |
 | `-y` | | | accept the default for everything not set by a flag |
-| `-no-tidy` | | | skip `go mod tidy` and ent code generation (works offline) |
+| `-no-tidy` | | | skip `go mod tidy` and code generation (ent, sqlc, buf); works offline |
 | `-no-git` | | | skip `git init` |
 
 Any prompt whose flag is set is not asked, so you can pin some answers and be
@@ -259,6 +265,89 @@ Uses `github.com/opensearch-project/opensearch-go/v4`. The generated
 cluster and returns the `*opensearchapi.Client`. Off by default. The local
 container takes about 1 GB of memory.
 
+### Kafka
+
+Uses [franz-go](https://github.com/twmb/franz-go), which is pure Go, so the
+static Docker image still works. The generated `internal/kafka` package has
+`Connect`, `Produce`, which waits for the broker's acknowledgement, and
+`Consume`, which joins a consumer group and commits offsets after each batch.
+`KAFKA_BROKERS` is a comma-separated list; empty disables Kafka. Locally,
+`just up` starts one `apache/kafka` broker in KRaft mode. Off by default.
+
+### OpenAPI
+
+Uses [huma](https://huma.rocks). Routes are functions with typed input and
+output structs, registered in `internal/server/api.go`. huma validates
+requests against the structs and derives an OpenAPI 3.1 document from them,
+served at `/openapi.json` and `/openapi.yaml` with a docs page at `/docs`.
+There is no spec file to keep in step. It works with all six frameworks; the
+plain routes (`/healthz` and the rest) stay as they are. Off by default.
+
+### gRPC
+
+Uses [buf](https://buf.build) and [ConnectRPC](https://connectrpc.com).
+
+- `proto/<name>/v1/greet.proto` defines an example service. `<name>` is the
+  project name reduced to lower-case letters and digits.
+- `buf generate` writes the Go code to `gen/`. `buf.gen.yaml` pins the two
+  code generators and runs them with `go run`, so buf is the only tool to
+  install.
+- `internal/rpc` implements the service, and the server mounts it on the
+  same port as the other routes, behind the same middleware.
+
+One handler answers Connect, gRPC and gRPC-Web clients. gRPC needs HTTP/2, so
+the server accepts it without TLS (h2c). Fiber has no HTTP/2, so a fiber
+project answers Connect and gRPC-Web clients only.
+
+`gomint new` runs the generation itself, with buf from your PATH or, without
+it, by building the pinned buf with `go run`, which takes a minute or two the
+first time. Off by default.
+
+### Scheduled jobs
+
+Uses `github.com/robfig/cron/v3`, inside the app. Jobs are registered in
+`internal/jobs/jobs.go` with a cron expression or an interval, and each run
+gets a deadline, a logger naming the job, and panic recovery.
+
+With more than one replica, a lock keeps each run to one of them:
+
+| Project has | Lock |
+| --- | --- |
+| Postgres | a Postgres advisory lock, which the database drops if the holder dies |
+| Redis | a Redis key that expires, used when `REDIS_URL` is set |
+| both | the Redis key when `REDIS_URL` is set, otherwise the advisory lock |
+| neither | none: every replica runs every job, and the app logs a warning at startup |
+
+The lock is released when the job ends. Replicas whose clocks differ by more
+than a job's run time can still each run it once, so keep jobs safe to repeat.
+Off by default.
+
+### Feature flags through OpenFeature
+
+`-flags yes` replaces the `Features` struct in the config with an
+`internal/flags` package built on [OpenFeature](https://openfeature.dev).
+Code asks `flags.Enabled(ctx, "new-checkout")`. The values still come from
+`FEATURE_*` variables (`FEATURE_NEW_CHECKOUT=true`), through OpenFeature's
+in-memory provider, until you swap in the provider of a flag service; call
+sites do not change. Off by default.
+
+### OpenTelemetry
+
+`-otel yes` adds `internal/telemetry`, which exports traces and metrics over
+OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and does nothing when it
+is empty.
+
+| Traced | With |
+| --- | --- |
+| every HTTP request, with the HTTP server metrics | `otelhttp`, or `otelfiber` for fiber |
+| database queries with `-orm sql`, `sqlx`, `bun` or `ent` | `otelsql` |
+| database queries with `-orm pgx` | `otelpgx` |
+| database queries with `-orm gorm`, and MongoDB | not traced |
+
+A request continues the caller's trace when it sends a `traceparent` header,
+and its log lines carry the `trace_id` next to the request ID. No collector
+is added to `docker-compose.yml`. Off by default.
+
 ### Migrations
 
 Which tool you get depends on the database and data layer:
@@ -312,6 +401,18 @@ and an example migration.
       internal/queue/rabbitmq.go     RabbitMQ client            (with RabbitMQ)
       internal/cache/redis.go        Redis client               (with Redis)
       internal/search/opensearch.go  OpenSearch client          (with OpenSearch)
+      internal/kafka/kafka.go        Kafka client               (with Kafka)
+      internal/jobs/jobs.go          scheduled jobs             (with cron)
+      internal/cache/lock.go         Redis lock for jobs        (with cron and Redis)
+      internal/database/lock.go      Postgres lock for jobs     (with cron and Postgres)
+      internal/flags/flags.go        OpenFeature flags          (with flags)
+      internal/telemetry/telemetry.go OpenTelemetry setup       (with otel)
+      internal/server/otel.go        request tracing            (with otel)
+      internal/server/api.go         typed routes               (with openapi)
+      buf.yaml  buf.gen.yaml         buf settings               (with grpc)
+      proto/<name>/v1/greet.proto    example service            (with grpc)
+      gen/                           generated gRPC code        (with grpc)
+      internal/rpc/greet.go          service implementation     (with grpc)
       ent/schema/user.go             example schema             (with ent)
       ent/generate.go                go:generate directive      (with ent)
       sqlc.yaml                      sqlc settings              (with sqlc)
@@ -329,7 +430,7 @@ and an example migration.
       go.mod  go.sum
 
 `docker-compose.yml` is left out when nothing needs a container (SQLite or no
-database, and no RabbitMQ, Redis or OpenSearch).
+database, and no RabbitMQ, Redis, OpenSearch or Kafka).
 
 ### `cmd/<name>/main.go`
 
@@ -337,11 +438,13 @@ Runs in this order:
 
 1. Load and validate config. On error it prints the problem and exits.
 2. Create the logger and log the version and commit.
-3. Open the database and ping it. A failure is fatal.
-4. Connect to RabbitMQ if `CLOUDAMQP_URL` is set; otherwise log a warning and carry on.
-5. Connect to Redis (`REDIS_URL`) and OpenSearch (`OPENSEARCH_URL`) the same way.
-6. Start the HTTP server, handing it one readiness check per dependency that connected.
-7. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period.
+3. Start telemetry and load feature flags, in projects that have them.
+4. Open the database and ping it. A failure is fatal.
+5. Connect to RabbitMQ if `CLOUDAMQP_URL` is set; otherwise log a warning and carry on.
+6. Connect to Redis (`REDIS_URL`), OpenSearch (`OPENSEARCH_URL`) and Kafka (`KAFKA_BROKERS`) the same way.
+7. Start the scheduled jobs.
+8. Start the HTTP server, handing it one readiness check per dependency that connected.
+9. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period, then wait for running jobs and send any buffered telemetry.
 
 ### Configuration
 
@@ -359,6 +462,9 @@ variables in.
 | `CLOUDAMQP_URL` | empty | empty disables RabbitMQ; the generated `.env` points at the local container |
 | `REDIS_URL` | empty | empty disables Redis; the generated `.env` points at the local container |
 | `OPENSEARCH_URL` | empty | empty disables OpenSearch; the generated `.env` points at the local container |
+| `KAFKA_BROKERS` | empty | comma-separated `host:port` list; empty disables Kafka |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | empty | OTLP/HTTP address of a collector; empty disables telemetry |
+| `REQUEST_TIMEOUT` | `30s` | deadline set on every request's context |
 | `FEATURE_EXAMPLE` | `false` | example feature flag |
 
 `.env` is git-ignored. `.env.example` is the committed copy with the same keys.
@@ -382,7 +488,9 @@ type Features struct {
 ```
 
 Set `FEATURE_NEW_CHECKOUT=true` and check `cfg.Features.NewCheckout`. Changing
-a flag needs a restart. There is no per-user targeting.
+a flag needs a restart. There is no per-user targeting. With `-flags yes`
+this struct is replaced by the `internal/flags` package, described under
+[Feature flags through OpenFeature](#feature-flags-through-openfeature).
 
 ### Logging
 
@@ -575,13 +683,14 @@ sent as basic auth.
 | `rabbitmq` | `rabbitmq:4-management-alpine` | 5672, 15672 (management UI) | `guest` / `guest` |
 | `redis` | `redis:8-alpine` | 6379 | none |
 | `opensearch` | `opensearchproject/opensearch:3` | 9200 | none; the security plugin is disabled |
+| `kafka` | `apache/kafka:4.4.0` | 9092 | none; one broker in KRaft mode |
 
 Only the services the project uses are written. Each has a health check, and
 `just up` waits until they pass. Database and OpenSearch data are kept in
 named volumes.
 
 The OpenSearch container runs as a single node over plain HTTP with security
-off, and MongoDB and Redis have no password. That is for local development
+off, and MongoDB, Redis and Kafka have no password. That is for local development
 only.
 
 ### `justfile`
@@ -589,7 +698,7 @@ only.
 | Recipe | Does | Present when |
 | --- | --- | --- |
 | `just` | lists recipes | always |
-| `just setup` | installs air, golangci-lint and govulncheck (and goose, sqlc) at fixed versions, downloads modules, turns on the pre-commit hook; with ent migrations, says so if the Atlas CLI is missing | always |
+| `just setup` | installs air, golangci-lint and govulncheck (and goose, sqlc, buf) at fixed versions, downloads modules, turns on the pre-commit hook; with ent migrations, says so if the Atlas CLI is missing | always |
 | `just dev` | runs with live reload (air) | always |
 | `just run` | runs once | always |
 | `just build` | compiles to `bin/<name>`, with the version and commit from git stamped in | always |
@@ -606,7 +715,8 @@ only.
 | `just migrate-down` | rolls back the last migration | migrations |
 | `just migrate-status` | shows applied and pending migrations | migrations |
 | `just migrate-new <name>` | goose: creates the next numbered, empty SQL migration. Atlas: writes a migration from the ent schema | migrations |
-| `just generate` | regenerates the ent client, or `internal/store/` with sqlc | ent, or sqlc |
+| `just generate` | regenerates what the project has: the ent client, `internal/store/` with sqlc, `gen/` with buf | ent, sqlc or grpc |
+| `just proto-lint` | `buf lint`, and `buf breaking` against the `main` branch | grpc |
 
 The justfile loads `.env`, so recipes see `DATABASE_URL` and the rest.
 
@@ -681,13 +791,15 @@ reachable hosts.
 5. Runs `gofmt -w .` on the new project.
 6. With ent: runs `go run -mod=mod entgo.io/ent/cmd/ent generate ./ent/schema`.
    With sqlc: runs `sqlc generate`, if sqlc is on the PATH.
+   With gRPC: runs `buf generate`, with buf from the PATH or built with `go run`.
 7. Runs `go mod tidy`, which downloads the libraries the generated code imports and writes `go.sum`.
 8. Runs `git init`, if git is installed.
 9. Prints the next commands.
 
 Steps 6 and 7 need network access. If either fails, the project is still
 written and the tool prints the command to run later (`just generate`,
-`go mod tidy`). Library versions are whatever `go mod tidy` resolves on the
+`go mod tidy`). An ent or gRPC project does not compile until its code has
+been generated, because the app imports it. Library versions are whatever `go mod tidy` resolves on the
 day you run it; they are not pinned by gomint.
 
 ## Developing gomint
@@ -726,13 +838,19 @@ SQL also needs its own template, as `tplMongo` has, and an exclusion in
 `main`, a field on `project`, a template, and a line each in `files`,
 `mainGo`, `configGo`, `envFile`, `compose` and `readme`.
 
+**Change a server template.** The OpenAPI, gRPC and OpenTelemetry options
+edit the chosen framework's server template with `mustReplace`, which stops
+the tool if the text it looks for is no longer there exactly once. After
+changing a template in `servers`, run the smoke script: its `api` projects
+cover those three options on every framework.
+
 **Add a data layer.** Add an entry to `orms` and a `case` in `databaseGo`
 that defines `Open(url string)` and `Close(...)`.
 
 Build and test:
 
     go build -o bin/gomint ./cmd/gomint
-    scripts/smoke.sh quick     # 30 representative projects
+    scripts/smoke.sh quick     # 47 representative projects
     scripts/smoke.sh           # every framework x database x data layer, plus Redis, OpenSearch and sqlc
 
 `smoke.sh` generates each project with real `go mod tidy`, then builds it,
@@ -751,7 +869,7 @@ GitHub Actions, in `.github/workflows/`.
 
 | Workflow | When | Does |
 | --- | --- | --- |
-| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates five projects offline and checks their Go files parse, cross-compiles for every release target |
+| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates seven projects offline and checks their Go files parse, cross-compiles for every release target |
 | `release.yml` | tags `v*` | runs the CI checks, builds `gomint` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
 
 To cut a release:
