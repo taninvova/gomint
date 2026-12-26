@@ -1,25 +1,25 @@
 #!/bin/sh
-# Installs the gokick binary from a GitHub release.
+# Installs the gomint binary from a GitHub release.
 #
-#   curl -fsSL https://raw.githubusercontent.com/taninvova/go-kit/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/taninvova/gomint/main/install.sh | sh
 #
 # Environment:
-#   GOKICK_VERSION   release tag to install (default: latest)
-#   GOKICK_BIN_DIR   where to put the binary (default: ~/.local/bin)
+#   GOMINT_VERSION   release tag to install (default: latest)
+#   GOMINT_BIN_DIR   where to put the binary (default: ~/.local/bin)
 set -eu
 
-repo="${GOKICK_REPO:-https://github.com/taninvova/go-kit}"
-version="${GOKICK_VERSION:-latest}"
-dest="${GOKICK_BIN_DIR:-$HOME/.local/bin}"
+repo="${GOMINT_REPO:-https://github.com/taninvova/gomint}"
+version="${GOMINT_VERSION:-latest}"
+dest="${GOMINT_BIN_DIR:-$HOME/.local/bin}"
 
-fail() { echo "gokick install: $*" >&2; exit 1; }
+fail() { echo "gomint install: $*" >&2; exit 1; }
 
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 
 case "$(uname -s)" in
   Linux)  os=linux ;;
   Darwin) os=darwin ;;
-  *) fail "unsupported system $(uname -s); on Windows download gokick-windows-amd64.exe from $repo/releases" ;;
+  *) fail "unsupported system $(uname -s); on Windows download gomint-windows-amd64.exe from $repo/releases" ;;
 esac
 case "$(uname -m)" in
   x86_64|amd64)  arch=amd64 ;;
@@ -32,12 +32,12 @@ if [ "$version" = latest ]; then
 else
   base="$repo/releases/download/$version"
 fi
-file="gokick-$os-$arch"
+file="gomint-$os-$arch"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Downloading gokick $version ($os/$arch)..."
+echo "Downloading gomint $version ($os/$arch)..."
 curl -fsSL -o "$tmp/$file" "$base/$file" \
   || fail "download failed: $base/$file"
 
@@ -61,8 +61,8 @@ fi
 
 mkdir -p "$dest"
 chmod +x "$tmp/$file"
-mv "$tmp/$file" "$dest/gokick"
-echo "Installed $dest/gokick ($("$dest/gokick" version 2>/dev/null || echo "$version"))"
+mv "$tmp/$file" "$dest/gomint"
+echo "Installed $dest/gomint ($("$dest/gomint" version 2>/dev/null || echo "$version"))"
 
 case ":$PATH:" in
   *":$dest:"*) ;;

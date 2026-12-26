@@ -1,12 +1,12 @@
-# gokick
+# gomint
 
-`gokick` scaffolds a Go web service. It asks which web framework, database,
+`gomint` scaffolds a Go web service. It asks which web framework, database,
 data layer and extras you want, then writes a project that is wired together
 and ready for `just dev`.
 
-    gokick new myapp
+    gomint new myapp
 
-The tool is one Go file (`cmd/gokick/main.go`) with no dependencies outside the standard library.
+The tool is one Go file (`cmd/gomint/main.go`) with no dependencies outside the standard library.
 
 - [Install](#install)
 - [Quick start](#quick-start)
@@ -15,49 +15,69 @@ The tool is one Go file (`cmd/gokick/main.go`) with no dependencies outside the 
 - [What gets generated](#what-gets-generated)
 - [Working in a generated project](#working-in-a-generated-project)
 - [How the tool runs](#how-the-tool-runs)
-- [Developing gokick](#developing-gokick)
+- [Developing gomint](#developing-gomint)
 - [CI and releases](#ci-and-releases)
 - [Troubleshooting](#troubleshooting)
 
 ## Install
 
-Pick one. All of them give you a `gokick` command.
+Pick one. All of them give you a `gomint` command.
 
 **Linux and macOS** (no Go needed):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/taninvova/go-kit/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/taninvova/gomint/main/install.sh | sh
 ```
 
 This downloads the latest released binary for your system (amd64 or arm64),
 checks it against the release's SHA-256 checksums and puts it in
-`~/.local/bin`. Run it again to update.
+`~/.local/bin`. Run it again to update. The checksum check is skipped, with a
+warning, on a system that has neither `sha256sum` nor `shasum`.
 
 **With Go** (any system, Go 1.22+):
 
 ```sh
-go install github.com/taninvova/go-kit/cmd/gokick@latest
+go install github.com/taninvova/gomint/cmd/gomint@latest
 ```
 
 The binary lands in `$(go env GOPATH)/bin`.
 
 **Windows**: use `go install` as above, or download
-`gokick-windows-amd64.exe` from the
-[Releases page](https://github.com/taninvova/go-kit/releases/latest).
+`gomint-windows-amd64.exe` from the
+[Releases page](https://github.com/taninvova/gomint/releases/latest).
 
-**From a clone**: `go install ./cmd/gokick`.
+**From a clone**: `go install ./cmd/gomint`.
 
 The install script takes its options as environment variables, set on the
 `sh` side of the pipe:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `GOKICK_VERSION` | `latest` | release tag to install, e.g. `v0.1.0` |
-| `GOKICK_BIN_DIR` | `~/.local/bin` | where the binary goes |
+| `GOMINT_VERSION` | `latest` | release tag to install, e.g. `v0.1.0` |
+| `GOMINT_BIN_DIR` | `~/.local/bin` | where the binary goes |
+| `GOMINT_REPO` | `https://github.com/taninvova/gomint` | repository to download from, for a fork or mirror |
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/taninvova/go-kit/main/install.sh | GOKICK_VERSION=v0.1.0 GOKICK_BIN_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/taninvova/gomint/main/install.sh | GOMINT_VERSION=v0.1.0 GOMINT_BIN_DIR=/usr/local/bin sh
 ```
+
+### Uninstall
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/taninvova/gomint/main/uninstall.sh | sh
+```
+
+This removes `gomint` from `~/.local/bin`. If you installed with
+`GOMINT_BIN_DIR`, pass the same value:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/taninvova/gomint/main/uninstall.sh | GOMINT_BIN_DIR=/usr/local/bin sh
+```
+
+The script only removes the binary in that folder. If another `gomint` is
+still on your PATH, such as one from `go install` in `$(go env GOPATH)/bin`,
+it prints the path so you can delete that file yourself. Projects you
+generated are not touched.
 
 ### What a generated project needs
 
@@ -72,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/taninvova/go-kit/main/install.sh | 
 
 Interactive:
 
-    $ gokick new myapp
+    $ gomint new myapp
     Go module path (e.g. github.com/you/myapp) [myapp]: github.com/you/myapp
 
     Web framework:
@@ -98,17 +118,19 @@ Then:
 
 Non-interactive:
 
-    gokick new myapp -framework chi -db postgres -orm sqlx \
+    gomint new myapp -framework chi -db postgres -orm sqlx \
         -rabbitmq yes -migrations yes -module github.com/you/myapp
 
-    gokick new myapp -y      # every default, no questions
+    gomint new myapp -y      # every default, no questions
 
 ## Command reference
 
-    gokick new <name> [flags]
+    gomint new <name> [flags]
+    gomint version
 
 `<name>` becomes the folder, the binary name and the default module path. It
-may contain letters, digits, `.`, `_` and `-`. The command stops if a folder
+must start with a letter or digit and may then contain letters, digits, `.`,
+`_` and `-`. The command stops if a folder
 with that name already exists. Flags can go before or after the name.
 
 | Flag | Values | Default with `-y` | Notes |
@@ -330,7 +352,7 @@ Rebuilds `./cmd/<name>` into `tmp/main` and restarts it when a `.go` or
 ### `Dockerfile`
 
 Two stages. The build stage uses `golang:<version>-alpine`, where the version
-is the Go version on the machine that ran `gokick`, and produces a static
+is the Go version on the machine that ran `gomint`, and produces a static
 binary (`CGO_ENABLED=0`). The final stage is
 `gcr.io/distroless/static-debian12:nonroot` with only the binary, running as a
 non-root user with `APP_ENV=production` and port 8080 exposed. Pass settings
@@ -364,7 +386,7 @@ Inside the container `localhost` is the container itself, so point
 
 ## How the tool runs
 
-`gokick new` does these steps in order:
+`gomint new` does these steps in order:
 
 1. Checks that `go` is on the PATH and that the target folder does not exist.
 2. Collects answers from flags and prompts.
@@ -379,11 +401,11 @@ Inside the container `localhost` is the container itself, so point
 Steps 6 and 7 need network access. If either fails, the project is still
 written and the tool prints the command to run later (`just generate`,
 `go mod tidy`). Library versions are whatever `go mod tidy` resolves on the
-day you run it; they are not pinned by gokick.
+day you run it; they are not pinned by gomint.
 
-## Developing gokick
+## Developing gomint
 
-Everything is in `cmd/gokick/main.go`:
+Everything is in `cmd/gomint/main.go`:
 
 | Part | Where |
 | --- | --- |
@@ -412,7 +434,7 @@ that defines `Open(url string)` and `Close(...)`.
 
 Build and test:
 
-    go build -o bin/gokick ./cmd/gokick
+    go build -o bin/gomint ./cmd/gomint
     scripts/smoke.sh quick     # 13 representative projects
     scripts/smoke.sh           # every framework x database x data layer
 
@@ -428,8 +450,8 @@ GitHub Actions, in `.github/workflows/`.
 
 | Workflow | When | Does |
 | --- | --- | --- |
-| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, generates one project offline and checks its Go files parse, cross-compiles for every release target |
-| `release.yml` | tags `v*` | runs the CI checks, builds `gokick` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
+| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates one project offline and checks its Go files parse, cross-compiles for every release target |
+| `release.yml` | tags `v*` | runs the CI checks, builds `gomint` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
 
 To cut a release:
 
@@ -438,11 +460,12 @@ To cut a release:
 
 The tag becomes the version the binary reports:
 
-    $ gokick version
-    gokick v0.1.0
+    $ gomint version
+    gomint v0.1.0
 
-A `go install ...@v0.1.0` build reports the same tag, and a build from a
-working tree reports `dev` or a pseudo-version. The workflows do not run
+A `go install ...@v0.1.0` build reports the same tag. A build from a working
+tree reports what Go derives from git, such as `v0.1.0+dirty` or a
+pseudo-version, or `dev` when there is no version information. The workflows do not run
 `scripts/smoke.sh`, because that needs to download every library; run it
 locally before tagging.
 
@@ -459,4 +482,4 @@ locally before tagging.
 | `just: command not found` | Install just, or run the commands from the `justfile` directly. |
 | `air: command not found` / `goose: command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
 | `just up` fails on a port | Something already listens on 5432, 3306, 5672 or 15672. Stop it or change the port mapping in `docker-compose.yml`. |
-| A generated project does not compile | A library changed its API since the template was written. Run `scripts/smoke.sh` to find which combination, and fix the template in `cmd/gokick/main.go`. |
+| A generated project does not compile | A library changed its API since the template was written. Run `scripts/smoke.sh` to find which combination, and fix the template in `cmd/gomint/main.go`. |

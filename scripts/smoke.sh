@@ -5,9 +5,9 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-bin="$root/bin/gokick"
+bin="$root/bin/gomint"
 work="$root/.smoke"
-[ -x "$bin" ] || (cd "$root" && go build -o bin/gokick ./cmd/gokick) || exit 1
+[ -x "$bin" ] || (cd "$root" && go build -o bin/gomint ./cmd/gomint) || exit 1
 rm -rf "$work" && mkdir -p "$work" && cd "$work" || exit 1
 
 pass=0; fail=0; failed=()

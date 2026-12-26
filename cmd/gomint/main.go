@@ -1,8 +1,8 @@
-// gokick - interactive scaffolder for Go web services.
+// gomint - interactive scaffolder for Go web services.
 //
 // Usage:
 //
-//	gokick new <project-name> [flags]
+//	gomint new <project-name> [flags]
 //
 // Always included: godotenv + typed/validated config (.env), zerolog, air
 // (.air.toml), justfile, Dockerfile, env-based feature flags, and a
@@ -89,11 +89,11 @@ func main() {
 		fNoGit     = flag.Bool("no-git", false, "skip 'git init'")
 	)
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: gokick new <project-name> [flags]\n       gokick version")
+		fmt.Fprintln(os.Stderr, "usage: gomint new <project-name> [flags]\n       gomint version")
 		flag.PrintDefaults()
 	}
 	if len(os.Args) > 1 && strings.TrimLeft(os.Args[1], "-") == "version" {
-		fmt.Println("gokick", buildVersion())
+		fmt.Println("gomint", buildVersion())
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "new" {
