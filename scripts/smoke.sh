@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Generates a project for each framework / database / data-layer combination,
-# plus one with the Redis and OpenSearch clients, and compiles it.
+# plus one with the Redis and OpenSearch clients and a few with sqlc, and
+# compiles it. The sqlc projects only compile their generated code when sqlc
+# is on the PATH (go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest).
 # Usage: scripts/smoke.sh [quick]
 #   quick = one project per framework and per data layer instead of the full matrix.
 set -uo pipefail
@@ -24,17 +26,27 @@ check() { # framework db orm [suffix extra-flags...]
   fi
 }
 
+# Options that do not depend on the framework: checked once in either mode.
+common() {
+  check nethttp postgres sql extras -redis yes -opensearch yes
+  check nethttp postgres pgx sqlc -sqlc yes
+  check nethttp postgres sql sqlc -sqlc yes
+  check nethttp mysql sql sqlc -sqlc yes
+  check nethttp sqlite sql sqlc-noschema -sqlc yes -migrations no
+}
+
 if [ "${1:-}" = quick ]; then
   for f in nethttp chi gin echo echo5 fiber; do check "$f" postgres sql; done
   for o in sqlx gorm bun ent; do check nethttp postgres "$o"; done
   check nethttp mysql gorm; check nethttp sqlite ent; check nethttp none sql
-  check nethttp mongodb sql
-  check nethttp postgres sql extras -redis yes -opensearch yes
+  check nethttp mongodb sql; check nethttp postgres pgx
+  common
 else
-  check nethttp postgres sql extras -redis yes -opensearch yes
+  common
   for f in nethttp chi gin echo echo5 fiber; do
     check "$f" none sql
     check "$f" mongodb sql
+    check "$f" postgres pgx
     for d in postgres mysql sqlite; do
       for o in sql sqlx gorm bun ent; do check "$f" "$d" "$o"; done
     done
