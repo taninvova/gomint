@@ -6,6 +6,8 @@
 # When golangci-lint is on the PATH, each project is linted as well, and when
 # actionlint is, so is each generated GitHub workflow.
 # The sqlc projects only compile their generated code when sqlc is on the PATH.
+# The gRPC projects use buf from the PATH, or build it with "go run" (slow the
+# first time).
 # Usage: scripts/smoke.sh [quick]
 #   quick = one project per framework and per data layer instead of the full matrix.
 set -uo pipefail
@@ -51,6 +53,18 @@ common() {
   check nethttp mongodb sql tc -testcontainers yes
   check nethttp postgres sql ci-github -ci github -testcontainers yes
   check nethttp postgres sql ci-gitlab -ci gitlab -testcontainers yes
+  # OpenAPI, gRPC and tracing touch each framework's server template.
+  for f in nethttp chi gin echo echo5 fiber; do
+    check "$f" postgres sql api -openapi yes -grpc yes -otel yes
+  done
+  # Query tracing and the scheduled-job lock differ per data layer.
+  for o in pgx sqlx gorm bun ent; do check nethttp postgres "$o" otel-cron -otel yes -cron yes; done
+  check nethttp mysql sqlx otel -otel yes
+  check nethttp mongodb sql otel-grpc -otel yes -grpc yes -cron yes
+  check nethttp postgres sql services -redis yes -kafka yes -cron yes -flags yes
+  check nethttp mysql sql cron-redis -redis yes -cron yes
+  check nethttp sqlite sql cron-nolock -cron yes -flags yes
+  check gin postgres ent everything -sqlc no -redis yes -opensearch yes -kafka yes -cron yes -flags yes -otel yes -openapi yes -grpc yes -testcontainers yes -ci github
 }
 
 if [ "${1:-}" = quick ]; then
