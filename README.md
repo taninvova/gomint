@@ -115,7 +115,7 @@ Then:
     just setup      # installs air and golangci-lint (and goose, sqlc), downloads modules, turns on the pre-commit hook
     just up         # starts the local services in Docker
     just migrate    # applies migrations/
-    just dev        # live reload; open http://localhost:8080/healthz
+    just dev        # live reload; open http://localhost:8080/health
 
 Non-interactive:
 
@@ -171,7 +171,7 @@ asked for the rest.
 
 | Key | Library | Notes |
 | --- | --- | --- |
-| `nethttp` | standard library `net/http` | uses the Go 1.22 method patterns (`GET /healthz`) |
+| `nethttp` | standard library `net/http` | uses the Go 1.22 method patterns (`GET /health`) |
 | `chi` | `github.com/go-chi/chi/v5` | |
 | `gin` | `github.com/gin-gonic/gin` | release mode, own recovery and request log |
 | `echo` | `github.com/labstack/echo/v4` | |
@@ -179,7 +179,7 @@ asked for the rest.
 | `fiber` | `github.com/gofiber/fiber/v2` | |
 
 Every choice produces the same `server` package API (`New`, `Start`,
-`Shutdown`), the same three routes (`GET /healthz`, `/readyz`, `/version`)
+`Shutdown`), the same four routes (`GET /health`, `/health/live`, `/ready`, `/version`)
 and the same request handling, described under
 [Requests and errors](#requests-and-errors).
 
@@ -281,7 +281,7 @@ output structs, registered in `internal/server/api.go`. huma validates
 requests against the structs and derives an OpenAPI 3.1 document from them,
 served at `/openapi.json` and `/openapi.yaml` with a docs page at `/docs`.
 There is no spec file to keep in step. It works with all six frameworks; the
-plain routes (`/healthz` and the rest) stay as they are. Off by default.
+plain routes (`/health` and the rest) stay as they are. Off by default.
 
 ### gRPC
 
@@ -387,7 +387,7 @@ and an example migration.
       internal/config/config.go      settings
       internal/logger/logger.go      zerolog setup
       internal/server/server.go      HTTP server, routes and middleware
-      internal/server/common.go      readiness checks, error format, request IDs
+      internal/server/common.go      health checks, error format, request IDs
       internal/server/server_test.go handler tests (with tests)
       internal/version/version.go    version and commit, set at build time
       internal/database/database_integration_test.go   database test in Docker (with testcontainers)
@@ -443,7 +443,7 @@ Runs in this order:
 5. Connect to RabbitMQ if `CLOUDAMQP_URL` is set; otherwise log a warning and carry on.
 6. Connect to Redis (`REDIS_URL`), OpenSearch (`OPENSEARCH_URL`) and Kafka (`KAFKA_BROKERS`) the same way.
 7. Start the scheduled jobs.
-8. Start the HTTP server, handing it one readiness check per dependency that connected.
+8. Start the HTTP server, handing it one health check per dependency that connected.
 9. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period, then wait for running jobs and send any buffered telemetry.
 
 ### Configuration
@@ -522,16 +522,27 @@ echo, echo v5 and fiber recover panics with their own middleware, and gin
 with its own recovery hook. The request ID, logger and deadline are a small
 hand-written middleware in every framework, so they behave the same.
 
-### Health, readiness and version
+### Health and version
 
 | Route | Answers |
 | --- | --- |
-| `GET /healthz` | 200 while the process is up |
-| `GET /readyz` | 200 when every connected dependency answers a ping within 2 seconds, otherwise 503. The body names each check as `ok` or `fail`; the error itself goes to the log |
+| `GET /health` | 200 when every connected dependency answers a ping within 2 seconds, otherwise 503. The body names each check as `ok` or `fail`; the error itself goes to the log |
+| `GET /ready` | the same checks and the same answer as `/health` |
+| `GET /health/live` | 200 while the process is up; checks no dependency |
 | `GET /version` | the version and commit the binary was built from |
 
-`/readyz` checks the database, RabbitMQ, Redis and OpenSearch, whichever the
-project has. A service that is switched off by an empty URL is not checked.
+`/health` and `/ready` check the database, RabbitMQ, Redis, OpenSearch and
+Kafka, whichever the project has. The checks run at the same time, so the
+slowest one sets the response time. A service that is switched off by an
+empty URL is not checked. With no dependencies, both routes answer 200.
+
+For Kubernetes, point the liveness probe at `/health/live` and the readiness
+and startup probes at `/ready` or `/health`. A liveness probe on a route that
+checks dependencies restarts the pod when one of them stops answering.
+
+A dependency that hangs takes the full 2 seconds to be reported, so set
+`timeoutSeconds` to 3 or more on the probes that use `/ready` or `/health`;
+the Kubernetes default is 1.
 
 `just build` and `just docker-build` stamp the version from
 `git describe --tags --always --dirty` and the short commit hash into
@@ -575,8 +586,8 @@ docker-in-docker (privileged mode).
 
 ### Tests
 
-With `-tests yes`, `internal/server/server_test.go` checks `/healthz`,
-`/readyz` with a passing and a failing check, and the request ID. It calls
+With `-tests yes`, `internal/server/server_test.go` checks `/health`
+and `/ready` with a passing and a failing check, `/health/live`, and the request ID. It calls
 the router directly, without opening a port, and uses the standard library
 only.
 
@@ -739,7 +750,7 @@ passes them.
 ## Working in a generated project
 
 **Add a route.** Routes are registered in `internal/server/server.go`, next
-to `/healthz`.
+to `/health`.
 
 **Use the database in a handler.** `main.go` opens the database but does not
 pass it to the server yet. Add a parameter to `server.New` and pass `db` from
@@ -909,3 +920,8 @@ locally before tagging.
 | `just up` fails on a port | Something already listens on one of 5432, 3306, 27017, 5672, 15672, 6379 or 9200. Stop it or change the port mapping in `docker-compose.yml` and the matching URL in `.env`. |
 | The `opensearch` container exits or never becomes healthy | It needs about 1 GB of memory. Give Docker more, or on Linux raise `vm.max_map_count` to 262144. |
 | A generated project does not compile | A library changed its API since the template was written. Run `scripts/smoke.sh` to find which combination, and fix the template in `cmd/gomint/main.go`. |
+
+## Licence
+
+gomint is released under the [MIT licence](LICENSE). The licence covers the
+tool itself; the projects it generates are yours, with no licence file added.
