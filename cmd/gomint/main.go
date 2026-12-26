@@ -6,8 +6,9 @@
 //
 // Always included: godotenv + typed/validated config (.env), zerolog, air
 // (.air.toml), justfile, Dockerfile, env-based feature flags, and a
-// docker-compose.yml for the local database / RabbitMQ. Prompted: web framework, database driver, ORM / data layer,
-// RabbitMQ (CloudAMQP) client. Every prompt can be pre-answered by a flag,
+// docker-compose.yml for the local services. Prompted: web framework,
+// database (SQL or MongoDB), ORM / data layer, and the RabbitMQ (CloudAMQP),
+// Redis and OpenSearch clients. Every prompt can be pre-answered by a flag,
 // and -y accepts the defaults for anything not given.
 package main
 
@@ -40,6 +41,7 @@ var (
 		{"postgres", "PostgreSQL (pgx)"},
 		{"mysql", "MySQL (go-sql-driver)"},
 		{"sqlite", "SQLite (pure Go, no cgo)"},
+		{"mongodb", "MongoDB (official driver)"},
 		{"none", "No database"},
 	}
 	orms = []option{
@@ -55,11 +57,17 @@ type project struct {
 	Name, Module, Dir  string
 	Framework, DB, ORM string
 	RabbitMQ           bool
+	Redis              bool
+	OpenSearch         bool
 	Migrations         bool   // goose SQL migrations
 	GoVersion          string // e.g. "1.25", used for the Docker image tag
 }
 
 var in = bufio.NewReader(os.Stdin)
+
+// sqlDB reports whether the project uses a SQL database, which is what the
+// data layers and goose migrations apply to.
+func (p project) sqlDB() bool { return p.DB != "none" && p.DB != "mongodb" }
 
 // version is set by the release build: go build -ldflags "-X main.version=v1.2.3".
 var version = "dev"
@@ -83,7 +91,9 @@ func main() {
 		fDB        = flag.String("db", "", "database: "+keys(databases))
 		fORM       = flag.String("orm", "", "data layer: "+keys(orms))
 		fRabbit    = flag.String("rabbitmq", "", "include RabbitMQ / CloudAMQP client: yes|no")
-		fMigrate   = flag.String("migrations", "", "add goose SQL migrations: yes|no (not offered with ent)")
+		fRedis     = flag.String("redis", "", "include Redis client: yes|no")
+		fSearch    = flag.String("opensearch", "", "include OpenSearch client: yes|no")
+		fMigrate   = flag.String("migrations", "", "add goose SQL migrations: yes|no (SQL databases only, not offered with ent)")
 		fYes       = flag.Bool("y", false, "accept defaults for everything not set by a flag")
 		fNoTidy    = flag.Bool("no-tidy", false, "skip 'go mod tidy' (no network needed)")
 		fNoGit     = flag.Bool("no-git", false, "skip 'git init'")
@@ -140,29 +150,14 @@ func main() {
 	p.Framework = pick("Web framework", frameworks, *fFramework, *fYes)
 	p.DB = pick("Database", databases, *fDB, *fYes)
 	p.ORM = "sql"
-	if p.DB != "none" {
+	if p.sqlDB() {
 		p.ORM = pick("ORM / data layer", orms, *fORM, *fYes)
 	}
-	switch strings.ToLower(*fRabbit) {
-	case "yes", "y", "true":
-		p.RabbitMQ = true
-	case "no", "n", "false":
-		p.RabbitMQ = false
-	case "":
-		p.RabbitMQ = *fYes || confirm("Include RabbitMQ client (CloudAMQP)?", true)
-	default:
-		fatal("-rabbitmq must be yes or no")
-	}
-	if p.DB != "none" && p.ORM != "ent" {
-		switch strings.ToLower(*fMigrate) {
-		case "yes", "y", "true":
-			p.Migrations = true
-		case "no", "n", "false":
-		case "":
-			p.Migrations = *fYes || confirm("Add SQL migrations (goose)?", true)
-		default:
-			fatal("-migrations must be yes or no")
-		}
+	p.RabbitMQ = yesNo("rabbitmq", *fRabbit, "Include RabbitMQ client (CloudAMQP)?", true, *fYes)
+	p.Redis = yesNo("redis", *fRedis, "Include Redis client?", false, *fYes)
+	p.OpenSearch = yesNo("opensearch", *fSearch, "Include OpenSearch client?", false, *fYes)
+	if p.sqlDB() && p.ORM != "ent" {
+		p.Migrations = yesNo("migrations", *fMigrate, "Add SQL migrations (goose)?", true, *fYes)
 	}
 	p.GoVersion = goMinorVersion()
 
@@ -251,6 +246,24 @@ func confirm(label string, def bool) bool {
 			return def
 		}
 	}
+}
+
+// yesNo resolves a yes/no choice: from the flag if given, the default when -y
+// is set, otherwise by asking.
+func yesNo(flagName, preset, label string, def, yes bool) bool {
+	switch strings.ToLower(preset) {
+	case "yes", "y", "true":
+		return true
+	case "no", "n", "false":
+		return false
+	case "":
+		if yes {
+			return def
+		}
+		return confirm(label, def)
+	}
+	fatal("-%s must be yes or no", flagName)
+	return false
 }
 
 // pick resolves one choice: from the flag if given, the first option when
@@ -360,6 +373,12 @@ func (p project) files() map[string]string {
 	if p.RabbitMQ {
 		f["internal/queue/rabbitmq.go"] = tplQueue
 	}
+	if p.Redis {
+		f["internal/cache/redis.go"] = tplCache
+	}
+	if p.OpenSearch {
+		f["internal/search/opensearch.go"] = tplSearch
+	}
 	if c := p.compose(); c != "" {
 		f["docker-compose.yml"] = c
 		f["justfile"] += tplJustCompose
@@ -384,7 +403,7 @@ func (p project) files() map[string]string {
 
 func (p project) mainGo() string {
 	imports := []string{"config", "logger", "server"}
-	var dbBlock, mqBlock string
+	var dbBlock, mqBlock, cacheBlock, searchBlock string
 	if p.DB != "none" {
 		imports = append(imports, "database")
 		dbBlock = `
@@ -408,6 +427,36 @@ func (p project) mainGo() string {
 		}
 		defer mq.Close()
 		log.Info().Msg("rabbitmq connected")
+	}
+`
+	}
+	if p.Redis {
+		imports = append(imports, "cache")
+		cacheBlock = `
+	if cfg.RedisURL == "" {
+		log.Warn().Msg("REDIS_URL not set - Redis disabled")
+	} else {
+		rdb, err := cache.Connect(context.Background(), cfg.RedisURL)
+		if err != nil {
+			log.Fatal().Err(err).Msg("connect redis")
+		}
+		defer rdb.Close()
+		log.Info().Msg("redis connected")
+	}
+`
+	}
+	if p.OpenSearch {
+		imports = append(imports, "search")
+		searchBlock = `
+	if cfg.OpenSearchURL == "" {
+		log.Warn().Msg("OPENSEARCH_URL not set - OpenSearch disabled")
+	} else {
+		osc, err := search.Connect(context.Background(), cfg.OpenSearchURL)
+		if err != nil {
+			log.Fatal().Err(err).Msg("connect opensearch")
+		}
+		defer osc.Close()
+		log.Info().Msg("opensearch connected")
 	}
 `
 	}
@@ -438,7 +487,7 @@ func main() {
 		os.Exit(1)
 	}
 	log := logger.New(cfg.LogLevel, cfg.AppEnv)
-` + dbBlock + mqBlock + `
+` + dbBlock + mqBlock + cacheBlock + searchBlock + `
 	srv := server.New(log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -477,16 +526,29 @@ func (p project) envFile() string {
 		} else {
 			s += "\nDATABASE_URL=file:__APP__.db\n"
 		}
+	case "mongodb":
+		// 127.0.0.1, not localhost: mongod listens on IPv4 only, and localhost
+		// can resolve to ::1, which some Docker runtimes forward over IPv6.
+		s += "\n# The path names the database the app uses.\nDATABASE_URL=mongodb://127.0.0.1:27017/__APP__\n"
 	}
 	s += "\n# Feature flags: one bool per flag in internal/config (Features struct)\nFEATURE_EXAMPLE=false\n"
 	if p.RabbitMQ {
 		s += "\n# Local broker from docker-compose.yml. For the hosted one, paste the URL from the\n# CloudAMQP console (amqps://user:pass@host/vhost). Empty disables RabbitMQ.\nCLOUDAMQP_URL=amqp://guest:guest@localhost:5672\n"
+	}
+	if p.Redis {
+		s += "\n# Local Redis from docker-compose.yml. Use rediss:// for TLS. Empty disables Redis.\nREDIS_URL=redis://localhost:6379/0\n"
+	}
+	if p.OpenSearch {
+		s += "\n# Local OpenSearch from docker-compose.yml. A hosted cluster takes\n# https://user:pass@host:9200. Empty disables OpenSearch.\nOPENSEARCH_URL=http://localhost:9200\n"
 	}
 	return s
 }
 
 // databaseGo builds internal/database for the chosen driver + data layer.
 func (p project) databaseGo() string {
+	if p.DB == "mongodb" {
+		return tplMongo
+	}
 	type drv struct{ name, pkg, gormPkg, gormAlias, bunDialect, entDialect string }
 	d := map[string]drv{
 		"postgres": {"pgx", "github.com/jackc/pgx/v5/stdlib", "gorm.io/driver/postgres", "postgres", "pgdialect", "Postgres"},
@@ -665,11 +727,17 @@ func (p project) readme() string {
 	s := "# __APP__\n\n" +
 		"- Web: " + label(frameworks, p.Framework) + "\n" +
 		"- Database: " + label(databases, p.DB) + "\n"
-	if p.DB != "none" {
+	if p.sqlDB() {
 		s += "- Data layer: " + label(orms, p.ORM) + "\n"
 	}
 	if p.RabbitMQ {
 		s += "- Messaging: RabbitMQ via CloudAMQP (cloudamqp/amqp-client.go)\n"
+	}
+	if p.Redis {
+		s += "- Cache: Redis (redis/go-redis)\n"
+	}
+	if p.OpenSearch {
+		s += "- Search: OpenSearch (opensearch-project/opensearch-go)\n"
 	}
 	if p.Migrations {
 		s += "- Migrations: goose (migrations/)\n"
@@ -700,6 +768,8 @@ Health check: http://localhost:8080/healthz
     internal/server/    HTTP server and routes
     internal/database/  database connection (if selected)
     internal/queue/     RabbitMQ client (if selected)
+    internal/cache/     Redis client (if selected)
+    internal/search/    OpenSearch client (if selected)
     ent/schema/         ent schemas (if selected); "just generate" rebuilds ent/
     migrations/         goose SQL migrations (if selected)
 `
@@ -715,11 +785,18 @@ func (p project) configGo() string {
 	if p.RabbitMQ {
 		fields += "\t// Empty disables RabbitMQ.\n\tCloudAMQPURL string §env:\"CLOUDAMQP_URL\"§\n"
 	}
+	if p.Redis {
+		fields += "\t// Empty disables Redis.\n\tRedisURL string §env:\"REDIS_URL\"§\n"
+	}
+	if p.OpenSearch {
+		fields += "\t// Empty disables OpenSearch.\n\tOpenSearchURL string §env:\"OPENSEARCH_URL\"§\n"
+	}
 	return strings.ReplaceAll(strings.Replace(tplConfig, "__FIELDS__", fields, 1), "§", "`")
 }
 
 // compose returns docker-compose.yml for the local dependencies, or "" if
-// the project needs none (SQLite / no database, and no RabbitMQ).
+// the project needs none (SQLite / no database, and no RabbitMQ, Redis or
+// OpenSearch).
 func (p project) compose() string {
 	var services, volumes string
 	switch p.DB {
@@ -729,9 +806,19 @@ func (p project) compose() string {
 	case "mysql":
 		services += composeMySQL
 		volumes += "  mysqldata:\n"
+	case "mongodb":
+		services += composeMongo
+		volumes += "  mongodata:\n"
 	}
 	if p.RabbitMQ {
 		services += composeRabbit
+	}
+	if p.Redis {
+		services += composeRedis
+	}
+	if p.OpenSearch {
+		services += composeOpenSearch
+		volumes += "  osdata:\n"
 	}
 	if services == "" {
 		return ""
@@ -781,8 +868,47 @@ const composeRabbit = `  rabbitmq:
       retries: 30
 `
 
+const composeMongo = `  mongo:
+    image: mongo:8
+    ports: ["27017:27017"]
+    volumes: ["mongodata:/data/db"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+`
+
+const composeRedis = `  redis:
+    image: redis:8-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+`
+
+// Security is off so local development works over plain HTTP with no
+// certificates or password. Never run it this way outside your machine.
+const composeOpenSearch = `  opensearch:
+    image: opensearchproject/opensearch:3
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports: ["9200:9200"]
+    volumes: ["osdata:/usr/share/opensearch/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+`
+
 const tplJustCompose = `
-# start local services (database / RabbitMQ) and wait until healthy
+# start local services from docker-compose.yml and wait until healthy
 up:
     docker compose up -d --wait
 
@@ -978,6 +1104,142 @@ func (c *Client) Subscribe(ctx context.Context, queueName string, handle func(ct
 }
 
 func (c *Client) Close() { _ = c.c.Close() }
+`
+
+const tplMongo = `
+// Package database opens the application's MongoDB connection
+// (go.mongodb.org/mongo-driver/v2).
+package database
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+// Open connects, pings and returns the database named in the URL path
+// (mongodb://host:27017/<database>). Get a collection with db.Collection("users").
+func Open(url string) (*mongo.Database, error) {
+	name := databaseName(url)
+	if name == "" {
+		return nil, errors.New("open database: the URL has no database name (mongodb://host:27017/<database>)")
+	}
+	client, err := mongo.Connect(options.Client().ApplyURI(url).SetMaxPoolSize(10))
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := client.Ping(ctx, nil); err != nil {
+		_ = client.Disconnect(context.Background())
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+	return client.Database(name), nil
+}
+
+// databaseName returns the path part of a MongoDB URL, without the query.
+func databaseName(url string) string {
+	_, rest, _ := strings.Cut(url, "://")
+	_, path, _ := strings.Cut(rest, "/")
+	name, _, _ := strings.Cut(path, "?")
+	return name
+}
+
+func Close(db *mongo.Database) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = db.Client().Disconnect(ctx)
+}
+`
+
+const tplCache = `
+// Package cache connects to Redis (github.com/redis/go-redis/v9).
+package cache
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// Connect parses the URL (redis://user:pass@host:6379/0, or rediss:// for
+// TLS), pings the server and returns the client. The client is safe to share
+// between goroutines:
+//
+//	err := rdb.Set(ctx, "key", "value", time.Hour).Err()
+//	val, err := rdb.Get(ctx, "key").Result() // err is redis.Nil when the key is missing
+func Connect(ctx context.Context, url string) (*redis.Client, error) {
+	opts, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse redis url: %w", err)
+	}
+	rdb := redis.NewClient(opts)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		_ = rdb.Close()
+		return nil, fmt.Errorf("ping redis: %w", err)
+	}
+	return rdb, nil
+}
+`
+
+const tplSearch = `
+// Package search connects to OpenSearch (github.com/opensearch-project/opensearch-go/v4).
+package search
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"time"
+
+	"github.com/opensearch-project/opensearch-go/v4"
+	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
+)
+
+// Connect pings the cluster and returns the client. A user and password in
+// the URL (https://user:pass@host:9200) are sent as basic auth. The client is
+// safe to share between goroutines:
+//
+//	_, err := osc.Index(ctx, opensearchapi.IndexReq{Index: "users", DocumentID: "1", Body: strings.NewReader(doc)})
+//	resp, err := osc.Search(ctx, &opensearchapi.SearchReq{Indices: []string{"users"}, Body: strings.NewReader(query)})
+func Connect(ctx context.Context, rawURL string) (*opensearchapi.Client, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse opensearch url: %w", err)
+	}
+	cfg := opensearch.Config{}
+	if u.User != nil {
+		cfg.Username = u.User.Username()
+		cfg.Password, _ = u.User.Password()
+		u.User = nil
+	}
+	cfg.Addresses = []string{u.String()}
+
+	client, err := opensearchapi.NewClient(opensearchapi.Config{Client: cfg})
+	if err != nil {
+		return nil, fmt.Errorf("connect opensearch: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := client.Ping(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("ping opensearch: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.IsError() {
+		return nil, fmt.Errorf("ping opensearch: %s", resp.Status())
+	}
+	return client, nil
+}
 `
 
 const tplEntGenerate = `

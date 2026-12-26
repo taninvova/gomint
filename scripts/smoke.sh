@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Generates a project for each framework / database / data-layer combination
-# and compiles it. Usage: scripts/smoke.sh [quick]
+# Generates a project for each framework / database / data-layer combination,
+# plus one with the Redis and OpenSearch clients, and compiles it.
+# Usage: scripts/smoke.sh [quick]
 #   quick = one project per framework and per data layer instead of the full matrix.
 set -uo pipefail
 
@@ -11,13 +12,15 @@ work="$root/.smoke"
 rm -rf "$work" && mkdir -p "$work" && cd "$work" || exit 1
 
 pass=0; fail=0; failed=()
-check() { # framework db orm
-  local name="p-$1-$2-$3"
-  if "$bin" new "$name" -y -no-git -framework "$1" -db "$2" -orm "$3" >"$name.log" 2>&1 \
+check() { # framework db orm [suffix extra-flags...]
+  local f="$1" d="$2" o="$3" suffix="${4:-}"
+  shift 3; [ $# -gt 0 ] && shift
+  local name="p-$f-$d-$o${suffix:+-$suffix}"
+  if "$bin" new "$name" -y -no-git -framework "$f" -db "$d" -orm "$o" "$@" >"$name.log" 2>&1 \
      && (cd "$name" && go build ./... && go vet ./...) >>"$name.log" 2>&1; then
-    pass=$((pass+1)); echo "ok    $1 $2 $3"
+    pass=$((pass+1)); echo "ok    $f $d $o $*"
   else
-    fail=$((fail+1)); failed+=("$name"); echo "FAIL  $1 $2 $3   (see .smoke/$name.log)"
+    fail=$((fail+1)); failed+=("$name"); echo "FAIL  $f $d $o $*   (see .smoke/$name.log)"
   fi
 }
 
@@ -25,9 +28,13 @@ if [ "${1:-}" = quick ]; then
   for f in nethttp chi gin echo echo5 fiber; do check "$f" postgres sql; done
   for o in sqlx gorm bun ent; do check nethttp postgres "$o"; done
   check nethttp mysql gorm; check nethttp sqlite ent; check nethttp none sql
+  check nethttp mongodb sql
+  check nethttp postgres sql extras -redis yes -opensearch yes
 else
+  check nethttp postgres sql extras -redis yes -opensearch yes
   for f in nethttp chi gin echo echo5 fiber; do
     check "$f" none sql
+    check "$f" mongodb sql
     for d in postgres mysql sqlite; do
       for o in sql sqlx gorm bun ent; do check "$f" "$d" "$o"; done
     done

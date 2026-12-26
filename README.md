@@ -85,7 +85,7 @@ generated are not touched.
 | --- | --- | --- |
 | Go | building and running | yes |
 | [just](https://github.com/casey/just) | the task runner (`just dev`, `just migrate`, ...) | yes, or run the commands in the `justfile` by hand |
-| Docker with Compose | `just up` (local database / RabbitMQ), `just docker-build` | only for those recipes |
+| Docker with Compose | `just up` (local database and other services), `just docker-build` | only for those recipes |
 | air, goose | live reload, migrations | installed for you by `just setup` |
 
 ## Quick start
@@ -112,7 +112,7 @@ Then:
 
     cd myapp
     just setup      # installs air (and goose), downloads modules
-    just up         # starts the local database and RabbitMQ in Docker
+    just up         # starts the local services in Docker
     just migrate    # applies migrations/
     just dev        # live reload; open http://localhost:8080/healthz
 
@@ -120,6 +120,8 @@ Non-interactive:
 
     gomint new myapp -framework chi -db postgres -orm sqlx \
         -rabbitmq yes -migrations yes -module github.com/you/myapp
+
+    gomint new myapp -db mongodb -redis yes -opensearch yes -y
 
     gomint new myapp -y      # every default, no questions
 
@@ -137,10 +139,12 @@ with that name already exists. Flags can go before or after the name.
 | --- | --- | --- | --- |
 | `-module` | any Go module path | the project name | e.g. `github.com/you/myapp` |
 | `-framework` | `nethttp`, `chi`, `gin`, `echo`, `echo5`, `fiber` | `nethttp` | |
-| `-db` | `postgres`, `mysql`, `sqlite`, `none` | `postgres` | |
-| `-orm` | `sql`, `sqlx`, `gorm`, `bun`, `ent` | `sql` | not asked when `-db none` |
+| `-db` | `postgres`, `mysql`, `sqlite`, `mongodb`, `none` | `postgres` | |
+| `-orm` | `sql`, `sqlx`, `gorm`, `bun`, `ent` | `sql` | SQL databases only; ignored with `-db mongodb` or `-db none` |
 | `-rabbitmq` | `yes`, `no` | `yes` | |
-| `-migrations` | `yes`, `no` | `yes` | not offered with `-db none` or `-orm ent` |
+| `-redis` | `yes`, `no` | `no` | |
+| `-opensearch` | `yes`, `no` | `no` | |
+| `-migrations` | `yes`, `no` | `yes` | SQL databases only; not offered with `-orm ent` |
 | `-y` | | | accept the default for everything not set by a flag |
 | `-no-tidy` | | | skip `go mod tidy` and ent code generation (works offline) |
 | `-no-git` | | | skip `git init` |
@@ -165,19 +169,28 @@ Every choice produces the same `server` package API (`New`, `Start`,
 `Shutdown`), a request-logging middleware that writes through zerolog, panic
 recovery where the framework has it, and `GET /healthz`.
 
-### Database driver
+### Database
 
 | Key | Driver | Default `DATABASE_URL` |
 | --- | --- | --- |
 | `postgres` | `github.com/jackc/pgx/v5/stdlib` | `postgres://postgres:postgres@localhost:5432/<name>?sslmode=disable` |
 | `mysql` | `github.com/go-sql-driver/mysql` | `root:root@tcp(localhost:3306)/<name>?parseTime=true` |
 | `sqlite` | `modernc.org/sqlite` (pure Go, no cgo) | `file:<name>.db` |
+| `mongodb` | `go.mongodb.org/mongo-driver/v2` | `mongodb://127.0.0.1:27017/<name>` |
 | `none` | | |
 
-The Postgres and MySQL defaults match the containers in the generated
-`docker-compose.yml`.
+The Postgres, MySQL and MongoDB defaults match the containers in the
+generated `docker-compose.yml`.
+
+With `mongodb` there is no data layer or migrations prompt. `database.Open`
+returns a `*mongo.Database` for the database named in the URL path, and stops
+with an error if the URL names none. The default URL uses `127.0.0.1` because
+`mongod` listens on IPv4 only, and `localhost` can resolve to `::1`, which
+some Docker runtimes (OrbStack, for one) forward over IPv6.
 
 ### Data layer
+
+For the SQL databases (`postgres`, `mysql`, `sqlite`):
 
 | Key | Library | `database.Open` returns |
 | --- | --- | --- |
@@ -200,11 +213,25 @@ Uses CloudAMQP's client, `github.com/cloudamqp/amqp-client.go`. The generated
 so a handler can receive the same message twice after a dropped connection.
 Write handlers to be idempotent.
 
+### Redis
+
+Uses `github.com/redis/go-redis/v9`. The generated `internal/cache` package
+has one function, `Connect`, which parses `REDIS_URL`, pings the server and
+returns the `*redis.Client`. Off by default.
+
+### OpenSearch
+
+Uses `github.com/opensearch-project/opensearch-go/v4`. The generated
+`internal/search` package has one function, `Connect`, which pings the
+cluster and returns the `*opensearchapi.Client`. Off by default. The local
+container takes about 1 GB of memory.
+
 ### Migrations
 
 [goose](https://github.com/pressly/goose) with plain SQL files in
 `migrations/`. A starter migration creates a `users` table in the dialect of
-the chosen database. Not offered with ent, which manages its own schema.
+the chosen database. Offered for the SQL databases only, and not with ent,
+which manages its own schema.
 
 ## What gets generated
 
@@ -215,10 +242,12 @@ the chosen database. Not offered with ent, which manages its own schema.
       internal/server/server.go      HTTP server and routes
       internal/database/database.go  database connection        (with a database)
       internal/queue/rabbitmq.go     RabbitMQ client            (with RabbitMQ)
+      internal/cache/redis.go        Redis client               (with Redis)
+      internal/search/opensearch.go  OpenSearch client          (with OpenSearch)
       ent/schema/user.go             example schema             (with ent)
       ent/generate.go                go:generate directive      (with ent)
       migrations/00001_init.sql      starter migration          (with migrations)
-      docker-compose.yml             local Postgres / MySQL / RabbitMQ
+      docker-compose.yml             local database and other services
       Dockerfile  .dockerignore
       .air.toml
       justfile
@@ -228,7 +257,7 @@ the chosen database. Not offered with ent, which manages its own schema.
       go.mod  go.sum
 
 `docker-compose.yml` is left out when nothing needs a container (SQLite or no
-database, and no RabbitMQ).
+database, and no RabbitMQ, Redis or OpenSearch).
 
 ### `cmd/<name>/main.go`
 
@@ -238,8 +267,9 @@ Runs in this order:
 2. Create the logger.
 3. Open the database and ping it. A failure is fatal.
 4. Connect to RabbitMQ if `CLOUDAMQP_URL` is set; otherwise log a warning and carry on.
-5. Start the HTTP server.
-6. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period.
+5. Connect to Redis (`REDIS_URL`) and OpenSearch (`OPENSEARCH_URL`) the same way.
+6. Start the HTTP server.
+7. On Ctrl-C or SIGTERM, shut the server down with a 10 second grace period.
 
 ### Configuration
 
@@ -255,6 +285,8 @@ variables in.
 | `LOG_LEVEL` | `info` (`debug` in the generated `.env`) | zerolog level |
 | `DATABASE_URL` | none | required when a database was chosen; the app will not start without it |
 | `CLOUDAMQP_URL` | empty | empty disables RabbitMQ; the generated `.env` points at the local container |
+| `REDIS_URL` | empty | empty disables Redis; the generated `.env` points at the local container |
+| `OPENSEARCH_URL` | empty | empty disables OpenSearch; the generated `.env` points at the local container |
 | `FEATURE_EXAMPLE` | `false` | example feature flag |
 
 `.env` is git-ignored. `.env.example` is the committed copy with the same keys.
@@ -292,6 +324,14 @@ with method, path, duration and, where the framework exposes it, status.
 open, 5 idle, 30 minute lifetime). `database.Close` closes it. The return type
 depends on the data layer (see [Data layer](#data-layer)).
 
+With MongoDB, `database.Open(url)` returns a `*mongo.Database` with a pool of
+at most 10 connections:
+
+```go
+users := db.Collection("users")
+_, err := users.InsertOne(ctx, bson.M{"email": "a@example.com"})
+```
+
 ### RabbitMQ client
 
 ```go
@@ -309,16 +349,51 @@ Queues are declared durable on first use. `Publish` returns after the broker
 confirms the message. To use the hosted broker, copy the URL from the
 CloudAMQP console (`amqps://user:pass@host/vhost`) into `CLOUDAMQP_URL`.
 
+### Redis client
+
+```go
+rdb, err := cache.Connect(ctx, cfg.RedisURL)
+
+err = rdb.Set(ctx, "key", "value", time.Hour).Err()
+val, err := rdb.Get(ctx, "key").Result() // err is redis.Nil when the key is missing
+```
+
+`REDIS_URL` takes `redis://user:pass@host:6379/0`, or `rediss://` for TLS.
+
+### OpenSearch client
+
+```go
+osc, err := search.Connect(ctx, cfg.OpenSearchURL)
+
+_, err = osc.Index(ctx, opensearchapi.IndexReq{
+    Index: "users", DocumentID: "1", Body: strings.NewReader(`{"email":"a@example.com"}`),
+})
+resp, err := osc.Search(ctx, &opensearchapi.SearchReq{
+    Indices: []string{"users"}, Body: strings.NewReader(`{"query":{"match_all":{}}}`),
+})
+```
+
+A user and password in `OPENSEARCH_URL` (`https://user:pass@host:9200`) are
+sent as basic auth.
+
 ### `docker-compose.yml`
 
 | Service | Image | Ports | Credentials |
 | --- | --- | --- | --- |
 | `postgres` | `postgres:17-alpine` | 5432 | `postgres` / `postgres`, database `<name>` |
 | `mysql` | `mysql:8.4` | 3306 | `root` / `root`, database `<name>` |
+| `mongo` | `mongo:8` | 27017 | none |
 | `rabbitmq` | `rabbitmq:4-management-alpine` | 5672, 15672 (management UI) | `guest` / `guest` |
+| `redis` | `redis:8-alpine` | 6379 | none |
+| `opensearch` | `opensearchproject/opensearch:3` | 9200 | none; the security plugin is disabled |
 
 Only the services the project uses are written. Each has a health check, and
-`just up` waits until they pass. Database data is kept in a named volume.
+`just up` waits until they pass. Database and OpenSearch data are kept in
+named volumes.
+
+The OpenSearch container runs as a single node over plain HTTP with security
+off, and MongoDB and Redis have no password. That is for local development
+only.
 
 ### `justfile`
 
@@ -377,12 +452,16 @@ pass it to the server yet. Add a parameter to `server.New` and pass `db` from
 `just generate`, then create tables in development with
 `client.Schema.Create(ctx)`.
 
+**Use Redis or OpenSearch in a handler.** As with the database, `main.go`
+connects but does not pass the client on. Add a parameter to `server.New`.
+
 **Switch to the hosted RabbitMQ.** Replace `CLOUDAMQP_URL` in `.env` with the
 CloudAMQP instance URL. The local container is then unused.
 
 **Run in Docker.** `just docker-run` builds and runs the image with `.env`.
 Inside the container `localhost` is the container itself, so point
-`DATABASE_URL` and `CLOUDAMQP_URL` at reachable hosts.
+`DATABASE_URL`, `CLOUDAMQP_URL`, `REDIS_URL` and `OPENSEARCH_URL` at
+reachable hosts.
 
 ## How the tool runs
 
@@ -414,7 +493,8 @@ Everything is in `cmd/gomint/main.go`:
 | Prompts | `ask`, `confirm`, `pick` |
 | Which files a project gets | `project.files` |
 | Templates that vary by choice | `mainGo`, `configGo`, `databaseGo`, `compose`, `envFile`, `readme` |
-| Static templates | `tpl*` constants, `servers`, `migrations` |
+| Static templates | `tpl*` constants (`tplMongo`, `tplQueue`, `tplCache`, `tplSearch`, ...), `servers`, `migrations` |
+| Compose services | `compose*` constants |
 
 Templates are Go strings. `__APP__`, `__MODULE__` and `__GOVERSION__` are
 replaced in every file. Templates that need backticks (struct tags) use `§`
@@ -425,9 +505,15 @@ and swap it afterwards, because a Go raw string cannot contain a backtick.
 `New(log zerolog.Logger) *Server`, `Start(addr string) error` and
 `Shutdown(ctx context.Context) error`.
 
-**Add a database.** Add an entry to `databases`, a row to the driver table in
+**Add a SQL database.** Add an entry to `databases`, a row to the driver table in
 `databaseGo`, a default URL in `envFile`, a service in `compose` if it needs a
-container, and a starter migration in `migrations`.
+container, and a starter migration in `migrations`. A database that is not
+SQL also needs its own template, as `tplMongo` has, and an exclusion in
+`project.sqlDB`.
+
+**Add an optional service.** Follow Redis: a flag and a `yesNo` call in
+`main`, a field on `project`, a template, and a line each in `files`,
+`mainGo`, `configGo`, `envFile`, `compose` and `readme`.
 
 **Add a data layer.** Add an entry to `orms` and a `case` in `databaseGo`
 that defines `Open(url string)` and `Close(...)`.
@@ -435,8 +521,8 @@ that defines `Open(url string)` and `Close(...)`.
 Build and test:
 
     go build -o bin/gomint ./cmd/gomint
-    scripts/smoke.sh quick     # 13 representative projects
-    scripts/smoke.sh           # every framework x database x data layer
+    scripts/smoke.sh quick     # 15 representative projects
+    scripts/smoke.sh           # every framework x database x data layer, plus Redis and OpenSearch
 
 `smoke.sh` generates each project with real `go mod tidy`, then runs
 `go build ./...` and `go vet ./...` in it. Output goes to `.smoke/`, with one
@@ -450,7 +536,7 @@ GitHub Actions, in `.github/workflows/`.
 
 | Workflow | When | Does |
 | --- | --- | --- |
-| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates one project offline and checks its Go files parse, cross-compiles for every release target |
+| `ci.yml` | pull requests, pushes to `main` | `gofmt` check, `go vet`, builds the tool, checks `install.sh` and `uninstall.sh` syntax, generates two projects offline and checks their Go files parse, cross-compiles for every release target |
 | `release.yml` | tags `v*` | runs the CI checks, builds `gomint` for linux and darwin (amd64, arm64) and windows (amd64), writes `checksums.txt`, and publishes a GitHub release with the binaries attached |
 
 To cut a release:
@@ -481,5 +567,8 @@ locally before tagging.
 | App exits with `connect rabbitmq` | The broker in `CLOUDAMQP_URL` is unreachable. Run `just up`, fix the URL, or empty it to disable RabbitMQ. |
 | `just: command not found` | Install just, or run the commands from the `justfile` directly. |
 | `air: command not found` / `goose: command not found` | Run `just setup`, and make sure `$(go env GOPATH)/bin` is on your PATH. |
-| `just up` fails on a port | Something already listens on 5432, 3306, 5672 or 15672. Stop it or change the port mapping in `docker-compose.yml`. |
+| App exits with `connect redis` or `connect opensearch` | The server in `REDIS_URL` or `OPENSEARCH_URL` is unreachable. Run `just up`, fix the URL, or empty it to disable that client. |
+| MongoDB: `connect database` with `connection reset by peer` on `[::1]` | The URL uses `localhost`, which resolved to IPv6. Use `127.0.0.1`. |
+| `just up` fails on a port | Something already listens on one of 5432, 3306, 27017, 5672, 15672, 6379 or 9200. Stop it or change the port mapping in `docker-compose.yml` and the matching URL in `.env`. |
+| The `opensearch` container exits or never becomes healthy | It needs about 1 GB of memory. Give Docker more, or on Linux raise `vm.max_map_count` to 262144. |
 | A generated project does not compile | A library changed its API since the template was written. Run `scripts/smoke.sh` to find which combination, and fix the template in `cmd/gomint/main.go`. |
